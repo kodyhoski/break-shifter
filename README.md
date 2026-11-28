@@ -1,2 +1,2 @@
 # break-shifter
-Personal Tool for Music Production. 
+Personal Tool.  
