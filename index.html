@@ -1,0 +1,663 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Break Shifter</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@75..125,400..900&display=swap" rel="stylesheet">
+<style>
+/* VOICE: a working studio tool, terse and confident, no decoration that isn't a control
+   IDEA: the front panel of a rack sampler: one big tempo readout, chunky mode keys, a waveform screen
+   PICTURE: the live waveform screen with beat grid and slice markers, plus the giant target tempo
+   COLOUR and TYPE: warm gray panel, black ink, sampler red-orange for action and slices; Archivo wide for readouts
+   LAYOUT: panel (tempo + modes + screen) on top, file strips below, one column on phones */
+:root{color-scheme:light dark;
+--bg:light-dark(#e9e7e1,#111214);--panel:light-dark(#f8f7f3,#1b1c20);--ink:light-dark(#121212,#f0eee8);
+--mute:light-dark(#5d5b56,#a19f99);--line:light-dark(#d3d0c8,#2e3035);--acc:light-dark(#e8400f,#ff5a2e);
+--accInk:#fff;--scr:light-dark(#1a1b1e,#0a0b0d);--wave:light-dark(#d9f0e4,#cfe9dc);--grid:#ffffff22}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Archivo,system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(18px,3vw,40px) max(4vw,14px);max-width:1240px;margin:0 auto}
+h1{font-size:clamp(30px,5vw,46px);line-height:1.05;margin:0 0 4px;font-stretch:115%;font-weight:850;text-wrap:balance}
+.sub{color:var(--mute);margin:0 0 18px;max-width:62ch}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:clamp(14px,2vw,22px);display:grid;grid-template-columns:minmax(0,300px) minmax(0,1fr);gap:20px}
+@media(max-width:760px){.panel{grid-template-columns:minmax(0,1fr)}}
+.lbl{font-size:13px;color:var(--mute);margin:0 0 6px;display:block}
+.tempo{display:flex;align-items:center;gap:8px}
+.tempo input{font:inherit;font-size:clamp(56px,9vw,84px);font-weight:900;font-stretch:125%;width:100%;max-width:3.3ch;background:none;border:0;color:var(--ink);padding:0;line-height:1;font-variant-numeric:tabular-nums}
+.tempo input:focus-visible{outline:2px solid var(--acc);border-radius:6px}
+.unit{font-weight:700;color:var(--mute)}
+.chips,.seg{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 16px}
+button,select,.btn{font:inherit;font-size:15px;min-height:44px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);padding:0 14px;cursor:pointer}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+button[aria-pressed=true]{background:var(--ink);color:var(--panel);border-color:var(--ink)}
+.go{background:var(--acc);color:var(--accInk);border-color:var(--acc);font-weight:700}
+button:disabled{opacity:.45;cursor:default}
+.seg button{flex:1 1 auto;font-weight:650}
+.hint{font-size:13px;color:var(--mute);margin:-8px 0 14px}
+.screen{background:var(--scr);border-radius:10px;position:relative;min-height:220px;overflow:hidden}
+.screen canvas{position:absolute;inset:0;width:100%;height:100%}
+.scrTop{position:absolute;left:12px;right:12px;top:8px;display:flex;justify-content:space-between;gap:8px;color:#e6efe9;font-size:13px;pointer-events:none;z-index:1}
+.scrTop b{font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.empty{position:absolute;inset:0;display:grid;place-items:center;color:#9fb3a8;text-align:center;padding:20px;font-size:15px}
+.transport{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;align-items:center}
+.drop{border:2px dashed var(--line);border-radius:14px;padding:18px;text-align:center;margin:18px 0;color:var(--mute)}
+.drop.on{border-color:var(--acc);color:var(--ink)}
+.drop label{display:inline-flex;align-items:center;margin-left:6px}
+input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
+.files{display:grid;gap:10px}
+.f{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px;display:grid;gap:10px}
+.f.sel{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc)}
+.fh{display:flex;gap:10px;align-items:baseline;justify-content:space-between;flex-wrap:wrap}
+.fn{font-weight:700;overflow-wrap:anywhere;background:none;border:0;padding:0;min-height:0;text-align:left;font-size:16px}
+.meta{font-size:13px;color:var(--mute);white-space:nowrap;font-variant-numeric:tabular-nums}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.row input[type=number]{font:inherit;font-size:16px;width:6.5em;min-height:44px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);padding:0 10px;font-variant-numeric:tabular-nums}
+.res{font-size:14px;font-variant-numeric:tabular-nums}
+.res b{color:var(--acc)}
+details{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:4px 14px;margin:14px 0}
+summary{min-height:44px;display:flex;align-items:center;cursor:pointer;font-weight:650}
+.opts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:14px;padding:6px 0 14px}
+.opts input[type=range]{width:100%;accent-color:var(--acc)}
+.opts input[type=number]{width:5em}
+.foot{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:16px}
+#msg{font-size:14px;color:var(--mute)}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div class="band">
+  <h1>Break Shifter</h1>
+  <p class="sub">Drop in breaks and loops, tell it what tempo they're at (or let it work that out), pick the tempo you want, and save the results.</p>
+
+  <section class="panel" aria-label="Controls">
+    <div>
+      <label class="lbl" for="tgt">Output tempo</label>
+      <div class="tempo"><input id="tgt" type="number" inputmode="decimal" min="40" max="300" step="0.01" value="172"><span class="unit">BPM</span></div>
+      <div class="chips" id="presets"></div>
+      <span class="lbl">Default mode</span>
+      <div class="seg" id="modeSeg"></div>
+      <p class="hint" id="modeHint"></p>
+    </div>
+    <div>
+      <div class="screen" id="screen">
+        <canvas id="cv"></canvas>
+        <div class="scrTop"><b id="scrName"></b><span id="scrInfo"></span></div>
+        <div class="empty" id="empty">Add a sample to see its waveform, beat grid and slices here.</div>
+      </div>
+      <div class="transport">
+        <button id="pOrig" disabled>Play original</button>
+        <button id="pRes" class="go" disabled>Play result</button>
+        <button id="pStop" disabled>Stop</button>
+        <button id="tLoop" aria-pressed="true">Loop</button>
+        <button id="tClick" aria-pressed="false">Click</button>
+      </div>
+    </div>
+  </section>
+
+  <div class="drop" id="drop">Drop audio files here, or
+    <label class="btn" for="fileIn">Choose files</label>
+    <input id="fileIn" type="file" accept="audio/*,.wav,.aif,.aiff,.mp3,.m4a,.flac" multiple>
+  </div>
+
+  <div class="files" id="files"></div>
+
+  <details>
+    <summary>Slice and detection settings</summary>
+    <div class="opts">
+      <div><span class="lbl">Slice at</span>
+        <select id="sliceBy"><option value="t">Transients (each hit)</option><option value="16">16th-note grid</option><option value="8">8th-note grid</option></select></div>
+      <div><label class="lbl" for="sens">Transient sensitivity <span id="sensV"></span></label>
+        <input id="sens" type="range" min="0.1" max="0.95" step="0.05" value="0.7"></div>
+      <div><span class="lbl">When slowing down a sliced break</span>
+        <select id="gap"><option value="gap">Leave gaps (classic ReCycle)</option><option value="fill">Stretch each slice's tail to fill</option></select></div>
+      <div><span class="lbl">Tempo detection range (BPM)</span>
+        <div class="row"><input id="lo" type="number" value="80" min="30" max="300" aria-label="Lowest tempo"> to <input id="hi" type="number" value="180" min="30" max="300" aria-label="Highest tempo"></div></div>
+      <div><span class="lbl">Loops</span>
+        <label class="row"><input id="snap" type="checkbox" checked style="width:22px;height:22px;accent-color:var(--acc)"> Lock detected tempo to a whole number of bars</label></div>
+    </div>
+  </details>
+
+  <div class="foot">
+    <button class="go" id="saveAll" disabled>Save all as zip</button>
+    <span id="msg"></span>
+  </div>
+</div>
+
+<script>
+// ===== Tempo tool DSP core (no external libraries) =====
+const DSP = (() => {
+  function fft(re, im) {
+    const n = re.length;
+    for (let i = 1, j = 0; i < n; i++) {
+      let bit = n >> 1;
+      for (; j & bit; bit >>= 1) j ^= bit;
+      j ^= bit;
+      if (i < j) { [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]]; }
+    }
+    for (let len = 2; len <= n; len <<= 1) {
+      const a = -2 * Math.PI / len, wr = Math.cos(a), wi = Math.sin(a);
+      for (let i = 0; i < n; i += len) {
+        let cr = 1, ci = 0;
+        for (let k = 0; k < len / 2; k++) {
+          const p = i + k, q = p + len / 2;
+          const tr = re[q] * cr - im[q] * ci, ti = re[q] * ci + im[q] * cr;
+          re[q] = re[p] - tr; im[q] = im[p] - ti; re[p] += tr; im[p] += ti;
+          const t = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = t;
+        }
+      }
+    }
+  }
+
+  const mono = chs => {
+    if (chs.length === 1) return chs[0];
+    const m = new Float32Array(chs[0].length);
+    for (const c of chs) for (let i = 0; i < m.length; i++) m[i] += c[i] / chs.length;
+    return m;
+  };
+
+  // Spectral-flux onset envelope
+  function onsetEnv(x, sr) {
+    const N = 1024, hop = 256, frames = Math.max(1, Math.floor((x.length - N) / hop) + 1);
+    const win = new Float32Array(N).map((_, i) => 0.5 - 0.5 * Math.cos(2 * Math.PI * i / N));
+    const env = new Float32Array(frames);
+    let prev = new Float32Array(N / 2);
+    const re = new Float64Array(N), im = new Float64Array(N);
+    for (let f = 0; f < frames; f++) {
+      const o = f * hop;
+      for (let i = 0; i < N; i++) { re[i] = (x[o + i] || 0) * win[i]; im[i] = 0; }
+      fft(re, im);
+      let flux = 0;
+      const cur = new Float32Array(N / 2);
+      for (let k = 1; k < N / 2; k++) {
+        cur[k] = Math.log1p(100 * Math.hypot(re[k], im[k]));
+        const d = cur[k] - prev[k];
+        if (d > 0) flux += d;
+      }
+      env[f] = flux; prev = cur;
+    }
+    return { env, hop, sr };
+  }
+
+  // Tempo by autocorrelation of the onset envelope, with harmonic support
+  function detectBPM(x, sr, lo = 80, hi = 180, loopDur = 0) {
+    const { env, hop } = onsetEnv(x, sr);
+    const n = env.length; let mean = 0;
+    for (const v of env) mean += v / n;
+    const e = env.map(v => v - mean);
+    const fps = sr / hop;
+    const ac = lag => { let s = 0; for (let i = 0; i + lag < n; i++) s += e[i] * e[i + lag]; return s / (n - lag); };
+    const maxLag = Math.min(n - 2, Math.ceil(fps * 60 / 40) * 4);
+    const A = new Float64Array(maxLag + 1);
+    for (let l = 1; l <= maxLag; l++) A[l] = ac(l);
+    const at = l => { const i = Math.floor(l), f = l - i; return i + 1 <= maxLag ? A[i] * (1 - f) + A[i + 1] * f : 0; };
+    let best = null;
+    for (let bpm = lo; bpm <= hi; bpm += 0.05) {
+      const lag = fps * 60 / bpm; // one beat
+      const score = at(lag) + 0.7 * at(2 * lag) + 0.5 * at(4 * lag) + 0.35 * at(lag / 2);
+      if (!best || score > best.score) best = { bpm, score };
+    }
+    if (!best) return null;
+    // octave check: prefer double tempo when it explains the pattern nearly as well
+    const sc = b => { const l = fps * 60 / b; return at(l) + 0.7 * at(2 * l) + 0.5 * at(4 * l) + 0.35 * at(l / 2); };
+    let bpm = best.bpm;
+    // loops: a tempo that makes the file a whole number of bars wins if it scores reasonably
+    if (loopDur > 0) {
+      let lb = null;
+      for (const bars of [0.5, 1, 2, 3, 4, 8, 16, 32]) {
+        const c = bars * 240 / loopDur;
+        if (c < lo || c > hi) continue;
+        const v = sc(c); if (!lb || v > lb.v) lb = { c, v };
+      }
+      if (lb && lb.v > 0.5 * best.score) bpm = lb.c;
+    }
+    if (bpm * 2 <= hi && sc(bpm * 2) > 0.75 * sc(bpm)) bpm *= 2;
+    return Math.round(bpm * 100) / 100;
+  }
+
+  // If tempo lands near a whole number of bars, lock to it exactly
+  function snapToLoop(bpm, dur) {
+    const bars = dur * bpm / 240;
+    for (const c of [0.5, 1, 2, 4, 8, 16, 32]) if (Math.abs(bars / c - 1) < 0.06) return { bpm: c * 240 / dur, bars: c };
+    return { bpm, bars: null };
+  }
+
+  function detectOnsets(x, sr, sens = 0.5) {
+    const { env, hop } = onsetEnv(x, sr);
+    const n = env.length, out = [0], w = 8;
+    const k = 1.0 + (1 - sens) * 2.5; let gmax = 0;
+    for (const v of env) gmax = Math.max(gmax, v);
+    const minGap = Math.round(0.06 * sr / hop);
+    let last = -minGap;
+    for (let i = 1; i < n - 1; i++) {
+      let isPeak = true;
+      for (let j = Math.max(0, i - 3); j <= Math.min(n - 1, i + 3); j++) if (env[j] > env[i] || (j < i && env[j] === env[i])) { isPeak = false; break; }
+      if (!isPeak) continue;
+      const win = [];
+      for (let j = Math.max(0, i - w); j <= Math.min(n - 1, i + w); j++) win.push(env[j]);
+      win.sort((a, b) => a - b);
+      const med = win[win.length >> 1];
+      if (env[i] > med * k && env[i] > gmax * (0.08 + (1 - sens) * 0.25) && i - last >= minGap) {
+        // locate the actual attack inside the analysis window
+        const B = 64, a0 = Math.max(0, i * hop), a1 = Math.min(x.length - B, i * hop + 1024 + hop);
+        let bestP = a0, bestD = -Infinity, pe = 0;
+        for (let p = a0; p < a1; p += B) {
+          let e = 0; for (let j = 0; j < B; j++) e += x[p + j] * x[p + j];
+          const d = Math.sqrt(e) - Math.sqrt(pe); if (p > a0 && d > bestD) { bestD = d; bestP = p; } pe = e;
+        }
+        let q = bestP, qv = Infinity;
+        for (let p = bestP; p > Math.max(0, bestP - B * 2); p--) { const v = Math.abs(x[p]); if (v < qv) { qv = v; q = p; } }
+        bestP = q;
+        if (bestP > sr * 0.02) out.push(bestP);
+        last = i;
+      }
+    }
+    return out;
+  }
+
+  const gridOnsets = (len, sr, bpm, div) => {
+    const step = 60 / bpm / (div / 4) * sr, out = [];
+    for (let t = 0; t < len - 1; t += step) out.push(Math.round(t));
+    return out;
+  };
+
+  // Varispeed: resample, pitch follows tempo (classic sampler)
+  function varispeed(chs, s) {
+    const inLen = chs[0].length, outLen = Math.max(1, Math.round(inLen * s)), step = inLen / outLen;
+    return chs.map(x => {
+      const y = new Float32Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const p = i * step, j = Math.floor(p), t = p - j;
+        const xm = x[j - 1] ?? x[j], x0 = x[j], x1 = x[j + 1] ?? x0, x2 = x[j + 2] ?? x1;
+        const c1 = 0.5 * (x1 - xm), c2 = xm - 2.5 * x0 + 2 * x1 - 0.5 * x2, c3 = 0.5 * (x2 - xm) + 1.5 * (x0 - x1);
+        y[i] = ((c3 * t + c2) * t + c1) * t + x0;
+      }
+      return y;
+    });
+  }
+
+  // WSOLA time-stretch: tempo changes, pitch stays
+  function wsola(chs, s, sr) {
+    const inLen = chs[0].length, outLen = Math.max(1, Math.round(inLen * s));
+    let N = 2 * Math.round(sr * 0.023); if (N > inLen) N = 2 * Math.max(16, Math.floor(inLen / 4));
+    const Hs = N / 2, tol = Math.round(sr * 0.012), D = 4;
+    const win = new Float32Array(N).map((_, i) => 0.5 - 0.5 * Math.cos(2 * Math.PI * i / N));
+    const m = mono(chs), md = new Float32Array(Math.ceil(inLen / D));
+    for (let i = 0; i < md.length; i++) { let a = 0; for (let j = 0; j < D; j++) a += m[i * D + j] || 0; md[i] = a / D; }
+    const out = chs.map(() => new Float32Array(outLen + N)), ws = new Float32Array(outLen + N);
+    const L = Math.floor(Hs / D), T = Math.floor(tol / D);
+    let prev = 0;
+    for (let k = 0; k * Hs < outLen; k++) {
+      const ideal = Math.round(k * Hs / s);
+      let pos = 0;
+      if (k > 0) {
+        const tgt = Math.floor((prev + Hs) / D), c = Math.floor(ideal / D);
+        let best = -Infinity, bd = 0;
+        for (let d = -T; d <= T; d++) {
+          const st = c + d; if (st < 0 || st + L >= md.length || tgt + L >= md.length) continue;
+          let xy = 0, yy = 1e-9;
+          for (let i = 0; i < L; i++) { const b = md[st + i]; xy += md[tgt + i] * b; yy += b * b; }
+          const sc = xy / Math.sqrt(yy);
+          if (sc > best) { best = sc; bd = d; }
+        }
+        pos = Math.max(0, Math.min(inLen - 1, ideal + bd * D));
+      }
+      const o = k * Hs;
+      for (let c = 0; c < chs.length; c++) { const x = chs[c], y = out[c]; for (let i = 0; i < N && pos + i < inLen; i++) y[o + i] += x[pos + i] * win[i]; }
+      for (let i = 0; i < N; i++) ws[o + i] += win[i];
+      prev = pos;
+    }
+    return out.map(y => { const r = new Float32Array(outLen); for (let i = 0; i < outLen; i++) r[i] = ws[i] > 1e-3 ? y[i] / ws[i] : y[i]; return r; });
+  }
+
+  // Slice & re-place (ReCycle-style): hits stay crisp
+  function sliceStretch(chs, onsets, s, sr, fill = false) {
+    const inLen = chs[0].length, outLen = Math.max(1, Math.round(inLen * s));
+    const out = chs.map(() => new Float32Array(outLen));
+    const fi = Math.round(0.001 * sr), fo = Math.round(0.004 * sr), atk = Math.round(0.03 * sr);
+    const ons = [...new Set(onsets)].filter(v => v >= 0 && v < inLen).sort((a, b) => a - b);
+    if (ons[0] !== 0) ons.unshift(0);
+    for (let i = 0; i < ons.length; i++) {
+      const a = ons[i], b = ons[i + 1] ?? inLen, seg = b - a;
+      const o = Math.round(a * s), slot = Math.min(outLen, Math.round(b * s)) - o;
+      if (slot <= 0) continue;
+      let parts = chs.map(x => x.subarray(a, b));
+      if (fill && slot > seg && seg - atk > 2048) {
+        const tail = wsola(parts.map(p => p.subarray(atk)), (slot - atk) / (seg - atk), sr);
+        parts = parts.map((p, c) => { const r = new Float32Array(slot); r.set(p.subarray(0, atk)); r.set(tail[c].subarray(0, slot - atk), atk); return r; });
+      }
+      const n = Math.min(slot, parts[0].length);
+      for (let c = 0; c < chs.length; c++) {
+        const p = parts[c], y = out[c];
+        for (let j = 0; j < n; j++) {
+          let g = 1;
+          if (j < fi && i > 0) g = j / fi;
+          if (j > n - fo) g *= (n - j) / fo;
+          y[o + j] += p[j] * g;
+        }
+      }
+    }
+    return out;
+  }
+
+  function encodeWAV(chs, sr) {
+    const n = chs[0].length, nc = chs.length, bps = 3, buf = new ArrayBuffer(44 + n * nc * bps), v = new DataView(buf);
+    const w = (o, s) => [...s].forEach((ch, i) => v.setUint8(o + i, ch.charCodeAt(0)));
+    w(0, 'RIFF'); v.setUint32(4, 36 + n * nc * bps, true); w(8, 'WAVE'); w(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, nc, true); v.setUint32(24, sr, true);
+    v.setUint32(28, sr * nc * bps, true); v.setUint16(32, nc * bps, true); v.setUint16(34, 24, true);
+    w(36, 'data'); v.setUint32(40, n * nc * bps, true);
+    let o = 44;
+    for (let i = 0; i < n; i++) for (let c = 0; c < nc; c++) {
+      let s = Math.max(-1, Math.min(1, chs[c][i])), q = Math.round(s * 8388607);
+      v.setUint8(o, q & 255); v.setUint8(o + 1, (q >> 8) & 255); v.setUint8(o + 2, (q >> 16) & 255); o += 3;
+    }
+    return new Uint8Array(buf);
+  }
+
+  const crcT = new Uint32Array(256).map((_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+  const crc32 = d => { let c = 0xFFFFFFFF; for (let i = 0; i < d.length; i++) c = crcT[(c ^ d[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+
+  // Store-only zip (WAV doesn't compress much anyway)
+  function makeZip(files) {
+    const enc = new TextEncoder(), parts = [], cen = []; let off = 0;
+    for (const f of files) {
+      const nm = enc.encode(f.name), crc = crc32(f.data), sz = f.data.length;
+      const h = new DataView(new ArrayBuffer(30));
+      h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true);
+      h.setUint32(14, crc, true); h.setUint32(18, sz, true); h.setUint32(22, sz, true); h.setUint16(26, nm.length, true);
+      parts.push(new Uint8Array(h.buffer), nm, f.data);
+      const c = new DataView(new ArrayBuffer(46));
+      c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true);
+      c.setUint32(16, crc, true); c.setUint32(20, sz, true); c.setUint32(24, sz, true); c.setUint16(28, nm.length, true); c.setUint32(42, off, true);
+      cen.push(new Uint8Array(c.buffer), nm);
+      off += 30 + nm.length + sz;
+    }
+    const cs = cen.reduce((a, b) => a + b.length, 0), e = new DataView(new ArrayBuffer(22));
+    e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true);
+    e.setUint32(12, cs, true); e.setUint32(16, off, true);
+    return new Blob([...parts, ...cen, new Uint8Array(e.buffer)], { type: 'application/zip' });
+  }
+
+  function bpmFromName(name) {
+    const b = name.replace(/\.[^.]+$/, '');
+    const m = b.match(/(\d{2,3}(?:\.\d+)?)\s*[-_ ]?\s*bpm/i) || b.match(/bpm\s*[-_ ]?\s*(\d{2,3}(?:\.\d+)?)/i);
+    if (m) return +m[1];
+    const all = [...b.matchAll(/(?<![\d.])(\d{2,3}(?:\.\d+)?)(?![\d.])/g)].map(x => +x[1]).filter(v => v >= 60 && v <= 200);
+    return all.length ? all[all.length - 1] : null;
+  }
+
+  return { mono, detectBPM, snapToLoop, detectOnsets, gridOnsets, varispeed, wsola, sliceStretch, encodeWAV, makeZip, bpmFromName, crc32 };
+})();
+
+{
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const MODES = {vari:['Varispeed','Pitch moves with tempo, like an old sampler. The authentic jungle sound, zero artifacts.'],
+  stretch:['Stretch','Tempo changes, pitch stays. Best for pads, vocals and bass; can soften drum hits on big jumps.'],
+  slice:['Slice','Chops each hit and moves it to the new grid. Drums stay crisp at any tempo.']};
+const SRC = {detect:'Detect', name:'Filename', bars:'Bars', type:'Type'};
+let ctx = null, files = [], sel = -1, mode = 'vari', player = null, view = 'orig', dl = null, direct = false, playStart = 0, playDur = 0, playView = 'orig';
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const tick = () => new Promise(r => setTimeout(r, 0));
+const tgt = () => { const v = parseFloat($('tgt').value); return v >= 40 && v <= 300 ? v : 172; };
+
+$('presets').innerHTML = [160,165,170,172,174,175].map(v => `<button data-v="${v}">${v}</button>`).join('');
+$('modeSeg').innerHTML = Object.entries(MODES).map(([k,[n]]) => `<button data-m="${k}">${n}</button>`).join('');
+const syncTop = () => {
+  for (const b of $('presets').children) b.setAttribute('aria-pressed', +b.dataset.v === tgt());
+  for (const b of $('modeSeg').children) b.setAttribute('aria-pressed', b.dataset.m === mode);
+  $('modeHint').textContent = MODES[mode][1];
+  $('sensV').textContent = Math.round($('sens').value * 100) + '%';
+};
+$('presets').onclick = e => { const v = e.target.dataset.v; if (v) { $('tgt').value = v; changed(); } };
+$('modeSeg').onclick = e => { const m = e.target.dataset.m; if (m) { mode = m; changed(); } };
+$('tgt').oninput = changed;
+for (const id of ['sliceBy','sens','gap','snap']) $(id).oninput = () => { if (id === 'snap') files.forEach(f => f.det = null); changed(); };
+for (const id of ['lo','hi']) $(id).onchange = () => { files.forEach(f => f.det = null); changed(); };
+
+function changed() { files.forEach(f => { f.out = null; f.ons = null; }); syncTop(); files.forEach(resolveSrc); render(); draw(); }
+
+// ---------- loading ----------
+async function addFiles(list) {
+  ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+  for (const file of list) {
+    const msg = `Loading ${file.name}…`; $('msg').textContent = msg;
+    try {
+      const buf = await ctx.decodeAudioData(await file.arrayBuffer());
+      const chs = []; for (let c = 0; c < Math.min(2, buf.numberOfChannels); c++) chs.push(buf.getChannelData(c).slice());
+      const f = {name: file.name, chs, sr: buf.sampleRate, dur: buf.duration, nameBpm: DSP.bpmFromName(file.name),
+        src: null, bpm: null, bars: 2, det: null, mode: 'default', out: null, ons: null, note: ''};
+      f.src = f.nameBpm ? 'name' : 'detect';
+      files.push(f); if (sel < 0) sel = 0;
+      resolveSrc(f);
+      render(); draw();
+      await tick();
+    } catch (e) { $('msg').textContent = `Couldn't read ${file.name}. Try WAV, AIFF or MP3.`; await sleep(1500); }
+  }
+  $('msg').textContent = '';
+  render(); draw();
+}
+
+function resolveSrc(f) {
+  f.note = '';
+  if (f.src === 'detect' || (f.src === 'name' && !f.nameBpm)) {
+    if (f.det == null) {
+      const lo = +$('lo').value || 80, hi = +$('hi').value || 180;
+      let b = DSP.detectBPM(DSP.mono(f.chs), f.sr, Math.min(lo, hi), Math.max(lo, hi), $('snap').checked ? f.dur : 0);
+      if (b && $('snap').checked) { const s = DSP.snapToLoop(b, f.dur); b = s.bpm; if (s.bars) f.bars = s.bars; }
+      f.det = b ? Math.round(b * 100) / 100 : 120;
+    }
+    f.bpm = f.det;
+    if (f.src === 'name') f.note = 'No tempo in the name, so it was detected.';
+  } else if (f.src === 'name') f.bpm = f.nameBpm;
+  else if (f.src === 'bars') f.bpm = Math.round(f.bars * 240 / f.dur * 100) / 100;
+  if (f.src !== 'bars') { const bb = f.dur * f.bpm / 240; if (bb >= 0.4) f.barsGuess = bb; }
+}
+
+// ---------- processing ----------
+const modeOf = f => f.mode === 'default' ? mode : f.mode;
+async function processFile(f) {
+  const key = [tgt(), f.bpm, modeOf(f), $('sliceBy').value, $('sens').value, $('gap').value].join('|');
+  if (f.out && f.key === key) return f.out;
+  const s = f.bpm / tgt(), m = modeOf(f);
+  await tick();
+  let out;
+  if (m === 'vari') out = DSP.varispeed(f.chs, s);
+  else if (m === 'stretch') out = DSP.wsola(f.chs, s, f.sr);
+  else {
+    f.ons = sliceOnsets(f);
+    out = DSP.sliceStretch(f.chs, f.ons, s, f.sr, $('gap').value === 'fill');
+  }
+  f.out = out; f.key = key;
+  return out;
+}
+function sliceOnsets(f) {
+  const by = $('sliceBy').value;
+  return by === 't' ? DSP.detectOnsets(DSP.mono(f.chs), f.sr, +$('sens').value) : DSP.gridOnsets(f.chs[0].length, f.sr, f.bpm, +by);
+}
+const outName = f => f.name.replace(/\.[^.]+$/, '').replace(/[\s_-]*\d{2,3}(\.\d+)?\s*bpm/i, '') + `_${tgt()}bpm_${modeOf(f)}.wav`;
+
+// ---------- list ----------
+function render() {
+  $('files').innerHTML = files.map((f, i) => {
+    const s = f.bpm / tgt(), st = 12 * Math.log2(tgt() / f.bpm), m = modeOf(f);
+    const pitch = m === 'vari' ? ` · pitch <b>${st >= 0 ? '+' : ''}${st.toFixed(2)} st</b>` : ' · pitch unchanged';
+    return `<article class="f${i === sel ? ' sel' : ''}" data-i="${i}">
+      <div class="fh"><button class="fn" data-act="sel">${esc(f.name)}</button>
+        <span class="meta">${f.dur.toFixed(2)} s${f.barsGuess && f.src !== 'bars' ? ` · ≈${f.barsGuess.toFixed(2)} bars` : ''}</span></div>
+      <div class="row"><span class="lbl" style="margin:0">Input tempo from</span>
+        <select data-act="src" aria-label="Input tempo source">${Object.entries(SRC).map(([k, n]) => `<option value="${k}"${k === f.src ? ' selected' : ''}>${n}</option>`).join('')}</select>
+        ${f.src === 'bars' ? `<select data-act="bars" aria-label="Length in bars">${[0.5,1,2,3,4,8,16,32].map(b => `<option${b === f.bars ? ' selected' : ''}>${b}</option>`).join('')}</select><span class="meta">bars</span>` : ''}
+        <input type="number" data-act="bpm" step="0.01" value="${f.bpm}" aria-label="Input tempo"><span class="meta">BPM</span>
+        <button data-act="half" aria-label="Halve input tempo">÷2</button><button data-act="dbl" aria-label="Double input tempo">×2</button></div>
+      <div class="row"><select data-act="mode" aria-label="Mode for this file"><option value="default"${f.mode === 'default' ? ' selected' : ''}>Default (${MODES[mode][0]})</option>${Object.entries(MODES).map(([k, [n]]) => `<option value="${k}"${f.mode === k ? ' selected' : ''}>${n}</option>`).join('')}</select>
+        <span class="res">${f.bpm} → <b>${tgt()}</b> BPM · length ×${s.toFixed(3)}${pitch}</span></div>
+      ${f.note ? `<span class="meta">${esc(f.note)}</span>` : ''}
+      <div class="row"><button data-act="play">Play result</button><button data-act="save" ${dl || direct ? '' : 'disabled'}>${direct ? 'Save WAV' : 'Save'}</button><button data-act="del">Remove</button></div>
+    </article>`;
+  }).join('');
+  const has = files.length > 0;
+  $('saveAll').disabled = !has || !(dl || direct);
+  $('saveAll').textContent = direct ? 'Save all as WAVs' : 'Save all as zip';
+  for (const id of ['pOrig','pRes','pStop']) $(id).disabled = !has;
+  $('empty').style.display = has ? 'none' : '';
+}
+$('files').addEventListener('click', async e => {
+  const el = e.target.closest('[data-act]'), card = e.target.closest('.f'); if (!card) return;
+  const i = +card.dataset.i, f = files[i], act = el && el.dataset.act;
+  if (sel !== i) { sel = i; view = 'orig'; render(); draw(); }
+  if (act === 'half' || act === 'dbl') { f.src = 'type'; f.bpm = Math.round(f.bpm * (act === 'dbl' ? 2 : 0.5) * 100) / 100; f.out = null; f.ons = null; render(); draw(); }
+  if (act === 'play') play('res');
+  if (act === 'save') saveFiles([f]);
+  if (act === 'del') { files.splice(i, 1); sel = Math.min(sel, files.length - 1); stop(); render(); draw(); }
+});
+$('files').addEventListener('change', e => {
+  const el = e.target.closest('[data-act]'), card = e.target.closest('.f'); if (!el || !card) return;
+  const f = files[+card.dataset.i], act = el.dataset.act;
+  if (act === 'src') { f.src = el.value; if (f.src === 'type') f.bpm = f.bpm; else resolveSrc(f); }
+  if (act === 'bars') { f.bars = +el.value; resolveSrc(f); }
+  if (act === 'bpm') { const v = parseFloat(el.value); if (v >= 20 && v <= 400) { f.src = 'type'; f.bpm = v; } }
+  if (act === 'mode') f.mode = el.value;
+  f.out = null; f.ons = null; render(); draw();
+});
+
+// ---------- playback ----------
+function stop() { if (player) { try { player.stop(); } catch (e) {} player = null; } }
+async function play(which) {
+  const f = files[sel]; if (!f) return;
+  ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+  try { await ctx.resume(); } catch (e) {}
+  stop();
+  $('msg').textContent = which === 'res' ? 'Working…' : '';
+  const chs = which === 'res' ? await processFile(f) : f.chs;
+  $('msg').textContent = '';
+  const bpm = which === 'res' ? tgt() : f.bpm, n = chs[0].length;
+  const b = ctx.createBuffer(chs.length, n, f.sr);
+  chs.forEach((c, i) => b.copyToChannel(c, i));
+  if ($('tClick').getAttribute('aria-pressed') === 'true') {
+    const step = 60 / bpm * f.sr, len = Math.round(0.02 * f.sr);
+    for (let k = 0; k * step < n; k++) {
+      const o = Math.round(k * step), fr = k % 4 ? 1500 : 2500;
+      for (let c = 0; c < chs.length; c++) { const d = b.getChannelData(c);
+        for (let j = 0; j < len && o + j < n; j++) d[o + j] += 0.35 * Math.sin(2 * Math.PI * fr * j / f.sr) * (1 - j / len); }
+    }
+  }
+  const node = ctx.createBufferSource(); node.buffer = b;
+  node.loop = $('tLoop').getAttribute('aria-pressed') === 'true';
+  node.connect(ctx.destination); node.start();
+  node.onended = () => { if (player === node) player = null; };
+  player = node; playStart = ctx.currentTime; playDur = b.duration; playView = which;
+  view = which; draw(); requestAnimationFrame(anim);
+}
+$('pOrig').onclick = () => play('orig');
+$('pRes').onclick = () => play('res');
+$('pStop').onclick = () => { stop(); draw(); };
+for (const id of ['tLoop','tClick']) $(id).onclick = e => { const b = e.currentTarget; b.setAttribute('aria-pressed', b.getAttribute('aria-pressed') !== 'true'); };
+
+// ---------- screen ----------
+const cv = $('cv'), cx = cv.getContext('2d');
+let head = -1;
+function anim() {
+  if (!player || !ctx) { head = -1; draw(); return; }
+  const t = ctx.currentTime - playStart;
+  head = player.loop ? (t % playDur) / playDur : Math.min(1, t / playDur);
+  draw(); requestAnimationFrame(anim);
+}
+function draw() {
+  const W = cv.clientWidth, H = cv.clientHeight, dpr = window.devicePixelRatio || 1;
+  cv.width = W * dpr; cv.height = H * dpr; cx.setTransform(dpr, 0, 0, dpr, 0, 0); cx.clearRect(0, 0, W, H);
+  const f = files[sel];
+  $('scrName').textContent = f ? f.name : '';
+  if (!f) { $('scrInfo').textContent = ''; return; }
+  const showRes = view === 'res' && f.out, chs = showRes ? f.out : f.chs, x = chs[0], n = x.length;
+  const bpm = showRes ? tgt() : f.bpm, m = modeOf(f);
+  $('scrInfo').textContent = `${showRes ? 'Result' : 'Original'} · ${bpm} BPM`;
+  const top = 30, h = H - top - 10, mid = top + h / 2;
+  // beat grid
+  const beat = 60 / bpm * f.sr;
+  for (let k = 0; k * beat < n; k++) {
+    const px = k * beat / n * W; cx.fillStyle = k % 4 ? '#ffffff14' : '#ffffff38';
+    cx.fillRect(Math.round(px), top, 1, h);
+  }
+  // waveform
+  cx.fillStyle = '#cfe9dc';
+  const per = n / W;
+  for (let px = 0; px < W; px++) {
+    let lo = 0, hi = 0; const a = Math.floor(px * per), b = Math.min(n, Math.floor((px + 1) * per));
+    for (let i = a; i < b; i += Math.max(1, (b - a) >> 6)) { const v = x[i]; if (v < lo) lo = v; if (v > hi) hi = v; }
+    cx.fillRect(px, mid - hi * h / 2, 1, Math.max(1, (hi - lo) * h / 2));
+  }
+  // slice markers
+  if (m === 'slice') {
+    if (!f.ons) f.ons = sliceOnsets(f);
+    const sc = showRes ? f.bpm / tgt() : 1, total = showRes ? n : f.chs[0].length;
+    cx.fillStyle = '#ff5a2e';
+    for (const o of f.ons) { const px = Math.round(o * sc / total * W); cx.fillRect(px, top, 2, h); cx.fillRect(px, top, 7, 4); }
+    $('scrInfo').textContent += ` · ${f.ons.length} slices`;
+  }
+  if (head >= 0 && playView === view) { cx.fillStyle = '#ffffff'; cx.fillRect(Math.round(head * W), top - 4, 2, h + 8); }
+}
+new ResizeObserver(() => draw()).observe($('screen'));
+
+// ---------- saving ----------
+async function saveFiles(list) {
+  if (direct) return saveDirect(list);
+  if (!dl) return;
+  $('msg').textContent = 'Rendering…';
+  const out = [], used = new Set();
+  for (const f of list) {
+    const chs = await processFile(f);
+    let nm = outName(f), k = 2; while (used.has(nm)) nm = nm.replace(/\.wav$/, '') + `_${k++}.wav`; used.add(nm);
+    out.push({name: nm, data: DSP.encodeWAV(chs, f.sr)});
+    await tick();
+  }
+  const zip = DSP.makeZip(out);
+  const zn = list.length === 1 ? out[0].name.replace(/\.wav$/, '.zip') : `breaks_${tgt()}bpm.zip`;
+  $('msg').textContent = '';
+  try { await dl.save({filename: zn, data: zip}); $('msg').textContent = `Saved ${zn}`; }
+  catch (e) {
+    const c = e && e.code;
+    $('msg').textContent = c === 'declined' ? 'Save cancelled.' : c === 'rate_limited' ? 'A save is already waiting. Try again in a moment.'
+      : c === 'host_unavailable' ? 'This app can\'t save files. Open the page in a browser to save.' : 'Saving isn\'t available here.';
+  }
+}
+$('saveAll').onclick = () => saveFiles(files);
+// Outside Claude (page opened as a file or hosted yourself): plain WAV downloads
+async function saveDirect(list) {
+  const used = new Set();
+  for (const f of list) {
+    $('msg').textContent = `Rendering ${f.name}…`;
+    const chs = await processFile(f);
+    let nm = outName(f), k = 2; while (used.has(nm)) nm = nm.replace(/\.wav$/, '') + `_${k++}.wav`; used.add(nm);
+    const url = URL.createObjectURL(new Blob([DSP.encodeWAV(chs, f.sr)], {type: 'audio/wav'}));
+    const a = document.createElement('a'); a.href = url; a.download = nm; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    await sleep(400);
+  }
+  $('msg').textContent = list.length > 1 ? `Saved ${list.length} WAVs. If your browser asks about multiple downloads, allow it.` : 'Saved.';
+}
+
+// ---------- drop / pick ----------
+$('fileIn').onchange = e => { addFiles([...e.target.files]); e.target.value = ''; };
+const drop = $('drop');
+['dragenter','dragover'].forEach(t => document.addEventListener(t, e => { e.preventDefault(); drop.classList.add('on'); }));
+['dragleave','drop'].forEach(t => document.addEventListener(t, e => { e.preventDefault(); if (t === 'drop' || e.target === drop) drop.classList.remove('on'); }));
+document.addEventListener('drop', e => { const l = [...(e.dataTransfer?.files || [])].filter(f => /audio|\.(wav|aiff?|mp3|m4a|flac)$/i.test(f.type + f.name)); if (l.length) addFiles(l); });
+
+// ---------- downloads capability ----------
+(async () => {
+  for (let t = 0; t < 20 && !(window.claude && window.claude.use); t++) await sleep(100);
+  if (!(window.claude && window.claude.use)) { direct = true; render(); return; }
+  try { dl = await window.claude.use('downloads'); } catch (e) { dl = null; }
+  if (!dl) $('msg').textContent = 'Saving isn\'t available in this view. Preview still works.';
+  render();
+})();
+
+syncTop(); render(); draw();
+}
+</script>
+</body>
+</html>
