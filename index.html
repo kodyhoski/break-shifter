@@ -4,8 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Break Shifter</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@75..125,400..900&display=swap" rel="stylesheet">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" href="icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Break Shifter">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#e9e7e1">
 <style>
 /* VOICE: a working studio tool, terse and confident, no decoration that isn't a control
    IDEA: the front panel of a rack sampler: one big tempo readout, chunky mode keys, a waveform screen
@@ -18,7 +24,7 @@
 --accInk:#fff;--scr:light-dark(#1a1b1e,#0a0b0d);--wave:light-dark(#d9f0e4,#cfe9dc);--grid:#ffffff22}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Archivo,system-ui,sans-serif;overflow-x:clip}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,BlinkMacSystemFont,system-ui,'Segoe UI',sans-serif;overflow-x:clip}
 .band{padding:clamp(18px,3vw,40px) max(4vw,14px);max-width:1240px;margin:0 auto}
 h1{font-size:clamp(30px,5vw,46px);line-height:1.05;margin:0 0 4px;font-stretch:115%;font-weight:850;text-wrap:balance}
 .sub{color:var(--mute);margin:0 0 18px;max-width:62ch}
@@ -626,7 +632,9 @@ async function saveFiles(list) {
 }
 $('saveAll').onclick = () => saveFiles(files);
 // Outside Claude (page opened as a file or hosted yourself): plain WAV downloads
+const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 async function saveDirect(list) {
+  if (isIOS && navigator.canShare) return saveShare(list);
   const used = new Set();
   for (const f of list) {
     $('msg').textContent = `Rendering ${f.name}…`;
@@ -638,6 +646,27 @@ async function saveDirect(list) {
     await sleep(400);
   }
   $('msg').textContent = list.length > 1 ? `Saved ${list.length} WAVs. If your browser asks about multiple downloads, allow it.` : 'Saved.';
+}
+
+async function saveShare(list) {
+  const used = new Set(), out = [];
+  for (const f of list) {
+    $('msg').textContent = `Rendering ${f.name}…`;
+    const chs = await processFile(f);
+    let nm = outName(f), k = 2; while (used.has(nm)) nm = nm.replace(/\.wav$/, '') + `_${k++}.wav`; used.add(nm);
+    out.push(new File([DSP.encodeWAV(chs, f.sr)], nm, {type: 'audio/wav'}));
+    await tick();
+  }
+  if (!navigator.canShare({files: out})) { $('msg').textContent = 'This browser can\'t hand off audio files.'; return; }
+  // the share sheet needs a fresh tap, so offer one once rendering is done
+  $('msg').innerHTML = '';
+  const b = document.createElement('button'); b.className = 'go';
+  b.textContent = out.length > 1 ? `Save ${out.length} WAVs` : 'Save WAV';
+  b.onclick = async () => {
+    try { await navigator.share({files: out}); $('msg').textContent = 'Done. Pick "Save to Files" in the share sheet.'; }
+    catch (e) { if (e.name !== 'AbortError') $('msg').textContent = 'Couldn\'t open the share sheet.'; }
+  };
+  $('msg').append(b, document.createTextNode(' Then choose "Save to Files".'));
 }
 
 // ---------- drop / pick ----------
@@ -657,6 +686,9 @@ document.addEventListener('drop', e => { const l = [...(e.dataTransfer?.files ||
 })();
 
 syncTop(); render(); draw();
+// ---------- offline: keep a copy of the app on the device ----------
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost'))
+  try { navigator.serviceWorker.register('sw.js').catch(() => {}); } catch (e) {}
 }
 </script>
 </body>
