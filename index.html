@@ -52,6 +52,10 @@ button:disabled{opacity:.45;cursor:default}
 .scrTop b{font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .empty{position:absolute;inset:0;display:grid;place-items:center;color:#9fb3a8;text-align:center;padding:20px;font-size:15px}
 .transport{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;align-items:center}
+.editbar{margin-top:10px;padding:10px 12px;border:1px dashed var(--acc);border-radius:10px}
+.editbar .hint{margin:0}
+.screen.editing{outline:2px solid var(--acc);outline-offset:2px}
+.screen.editing canvas{touch-action:none;cursor:crosshair}
 .drop{border:2px dashed var(--line);border-radius:14px;padding:18px;text-align:center;margin:18px 0;color:var(--mute)}
 .drop.on{border-color:var(--acc);color:var(--ink)}
 .drop label{display:inline-flex;align-items:center;margin-left:6px}
@@ -108,6 +112,15 @@ summary{min-height:44px;display:flex;align-items:center;cursor:pointer;font-weig
         <button id="tLoop" aria-pressed="true">Loop</button>
         <button id="tClick" aria-pressed="false">Click</button>
       </div>
+      <div class="transport" id="tools">
+        <span class="lbl" style="margin:0">Edit</span>
+        <button id="eHits" aria-pressed="false" disabled>Hits</button>
+        <button id="eTrim" aria-pressed="false" disabled>Trim / downbeat</button>
+      </div>
+      <div class="editbar" id="editBar" hidden>
+        <p class="hint" id="editHint"></p>
+        <div class="transport" id="editBtns"></div>
+      </div>
     </div>
   </section>
 
@@ -126,6 +139,7 @@ summary{min-height:44px;display:flex;align-items:center;cursor:pointer;font-weig
         <select id="sliceBy"><option value="t">Every hit</option><option value="tg">Hits on the 16th grid only</option><option value="16">16th-note grid</option><option value="8">8th-note grid</option></select></div>
       <div><label class="lbl" for="sens">Hit sensitivity <span id="sensV"></span></label>
         <input id="sens" type="range" min="0.1" max="0.95" step="0.05" value="0.7"></div>
+      <label class="chk"><input id="magnet" type="checkbox" checked> Edited hits and trim lines snap to the nearest attack</label>
       <h3>Stretch</h3>
       <label class="chk"><input id="sharp" type="checkbox" checked> Keep the original hits sharp</label>
       <h3>Slice</h3>
@@ -219,8 +233,8 @@ const DSP = (() => {
   }
 
   // ---------- tempo ----------
-  function detectTempo(x, sr, { lo = 80, hi = 180, loopDur = 0 } = {}) {
-    const { env, fps } = novelty(x, sr), n = env.length;
+  function detectTempo(x, sr, { lo = 80, hi = 180, loopDur = 0, nov = null } = {}) {
+    const { env, fps } = nov || novelty(x, sr), n = env.length;
     // remove slow trend so only "hits" remain
     const W = Math.max(1, Math.round(0.25 * fps)), e = new Float64Array(n);
     let acc = 0;
@@ -291,8 +305,8 @@ const DSP = (() => {
   }
 
   // ---------- onsets ----------
-  function detectOnsets(x, sr, sens = 0.7, { bpm = 0, onGrid = false } = {}) {
-    const { env, hop, fps } = novelty(x, sr), n = env.length;
+  function detectOnsets(x, sr, sens = 0.7, { bpm = 0, onGrid = false, nov = null } = {}) {
+    const { env, hop, fps } = nov || novelty(x, sr), n = env.length;
     const W = Math.round(0.1 * fps), L = Math.max(1, Math.round(0.03 * fps));
     let mean = 0; for (const v of env) mean += v / n;
     const k = 1.15 + (1 - sens) * 2, delta = mean * (0.15 + (1 - sens) * 1.2);
@@ -443,15 +457,17 @@ const DSP = (() => {
   // Every hit is modelled as a bank of decaying resonances (frequency, decay, amplitude, phase)
   // plus a noise layer. Stretching scales how long the resonances ring, not where the audio is read,
   // so slowed-down drums turn into tuned bells and sped-up ones into tight pings.
-  function cholSolve(G, r, n) {
+  function cholFactor(G, n) {
     const L = new Float64Array(n * n);
     for (let i = 0; i < n; i++) for (let j = 0; j <= i; j++) {
       let s = G[i * n + j]; for (let k = 0; k < j; k++) s -= L[i * n + k] * L[j * n + k];
       L[i * n + j] = i === j ? Math.sqrt(Math.max(s, 1e-18)) : s / L[j * n + j];
     }
-    const y = new Float64Array(n);
+    return L;
+  }
+  function cholSolve(L, r, n) {
+    const y = new Float64Array(n), z = new Float64Array(n);
     for (let i = 0; i < n; i++) { let s = r[i]; for (let k = 0; k < i; k++) s -= L[i * n + k] * y[k]; y[i] = s / L[i * n + i]; }
-    const z = new Float64Array(n);
     for (let i = n - 1; i >= 0; i--) { let s = y[i]; for (let k = i + 1; k < n; k++) s -= L[k * n + i] * z[k]; z[i] = s / L[i * n + i]; }
     return z;
   }
@@ -487,6 +503,7 @@ const DSP = (() => {
     const inLen = chs[0].length, outLen = Math.max(1, Math.round(inLen * s)), nc = chs.length;
     const out = chs.map(() => new Float32Array(outLen)), ons = sanitize(onsets, inLen);
     const H = Math.round(0.003 * sr), X = Math.round(0.0015 * sr), fo = Math.round(0.004 * sr);
+    const mo = mono(chs); // mixed once, not once per slice
     const rnd = (() => { let a = 12345; return () => ((a = (a * 1103515245 + 12345) >>> 0) / 4294967296) * 2 - 1; })();
     for (let i = 0; i < ons.length; i++) {
       const a = ons[i], b = ons[i + 1] ?? inLen, seg = b - a;
@@ -496,28 +513,42 @@ const DSP = (() => {
         for (let c = 0; c < nc; c++) for (let j = 0; j < Math.min(slot, seg); j++) out[c][o + j] += chs[c][a + j] * (j > Math.min(slot, seg) - fo ? (Math.min(slot, seg) - j) / fo : 1);
         continue;
       }
-      const W = Math.min(seg - H, Math.round(0.4 * sr)), Wfit = Math.min(W, 6000);
-      const md = findModes(mono(chs).subarray(a + H, a + H + W), sr, modes);
+      const W = Math.min(seg - H, Math.round(0.4 * sr)), Wfit = Math.min(W, 4096);
+      const md = findModes(mo.subarray(a + H, a + H + W), sr, modes);
       const K = md.length, n2 = 2 * K, decIn = md.map(q => Math.exp(-q.d / sr));
       const decOut = md.map(q => Math.exp(-q.d / (s * ring) / sr)), w = md.map(q => 2 * Math.PI * q.f / sr);
       const tlen = slot - H;
-      for (let c = 0; c < nc; c++) {
-        const x = chs[c], y = out[c];
-        // least-squares amplitudes + phases for this channel
-        let coef = new Float64Array(n2);
-        if (K) {
-          const G = new Float64Array(n2 * n2), r = new Float64Array(n2), basis = new Float64Array(n2);
-          const zr = new Float64Array(K).fill(1), zi = new Float64Array(K);
-          const cr = md.map((q, k) => decIn[k] * Math.cos(w[k])), ci = md.map((q, k) => decIn[k] * Math.sin(w[k]));
-          for (let t = 0; t < Wfit; t++) {
-            for (let k = 0; k < K; k++) { basis[2 * k] = zr[k]; basis[2 * k + 1] = zi[k]; const nr = zr[k] * cr[k] - zi[k] * ci[k]; zi[k] = zr[k] * ci[k] + zi[k] * cr[k]; zr[k] = nr; }
-            const v = x[a + H + t];
-            for (let p = 0; p < n2; p++) { const bp = basis[p]; if (bp === 0) continue; r[p] += bp * v; const row = p * n2; for (let q = 0; q <= p; q++) G[row + q] += bp * basis[q]; }
-          }
-          let tr = 0; for (let p = 0; p < n2; p++) tr += G[p * n2 + p];
-          for (let p = 0; p < n2; p++) { G[p * n2 + p] += 1e-4 * tr / n2 + 1e-12; for (let q = 0; q < p; q++) G[q * n2 + p] = G[p * n2 + q]; }
-          coef = cholSolve(G, r, n2);
+      // least-squares amplitudes + phases: the basis is shared, so one matrix serves every channel
+      const coefs = chs.map(() => new Float64Array(n2));
+      if (K) {
+        const G = new Float64Array(n2 * n2), rs = chs.map(() => new Float64Array(n2)), basis = new Float64Array(n2);
+        const zr = new Float64Array(K).fill(1), zi = new Float64Array(K);
+        const cr = md.map((q, k) => decIn[k] * Math.cos(w[k])), ci = md.map((q, k) => decIn[k] * Math.sin(w[k]));
+        // right-hand sides: one pass over the audio per channel
+        for (let t = 0; t < Wfit; t++) {
+          for (let k = 0; k < K; k++) { basis[2 * k] = zr[k]; basis[2 * k + 1] = zi[k]; const nr = zr[k] * cr[k] - zi[k] * ci[k]; zi[k] = zr[k] * ci[k] + zi[k] * cr[k]; zr[k] = nr; }
+          for (let c = 0; c < nc; c++) { const v = chs[c][a + H + t], r = rs[c]; for (let p = 0; p < n2; p++) r[p] += basis[p] * v; }
         }
+        // Gram matrix in closed form: every entry is a geometric series of damped complex exponentials
+        const geo = (ur, ui) => { // sum_{t<Wfit} u^t
+          const m = Math.hypot(ur, ui), an = Math.atan2(ui, ur), mW = Math.pow(m, Wfit);
+          const nr = 1 - mW * Math.cos(an * Wfit), ni = -mW * Math.sin(an * Wfit), dr = 1 - ur, di = -ui, dd = dr * dr + di * di;
+          return dd < 1e-20 ? [Wfit, 0] : [(nr * dr + ni * di) / dd, (ni * dr - nr * di) / dd];
+        };
+        for (let p = 0; p < K; p++) for (let q = 0; q <= p; q++) {
+          const [ar, ai] = geo(cr[p] * cr[q] - ci[p] * ci[q], cr[p] * ci[q] + ci[p] * cr[q]); // sum (z_p z_q)^t
+          const [br, bi] = geo(cr[p] * cr[q] + ci[p] * ci[q], ci[p] * cr[q] - cr[p] * ci[q]); // sum (z_p conj z_q)^t
+          const cc = 0.5 * (ar + br), ss = 0.5 * (br - ar), cs = 0.5 * (ai - bi), sc2 = 0.5 * (ai + bi);
+          const set = (i, j, v) => { G[i * n2 + j] = v; G[j * n2 + i] = v; };
+          set(2 * p, 2 * q, cc); set(2 * p + 1, 2 * q + 1, ss); set(2 * p, 2 * q + 1, cs); set(2 * p + 1, 2 * q, sc2);
+        }
+        let tr = 0; for (let p = 0; p < n2; p++) tr += G[p * n2 + p];
+        for (let p = 0; p < n2; p++) G[p * n2 + p] += 1e-4 * tr / n2 + 1e-12;
+        const L = cholFactor(G, n2);
+        rs.forEach((r, c) => { coefs[c] = cholSolve(L, r, n2); });
+      }
+      for (let c = 0; c < nc; c++) {
+        const x = chs[c], y = out[c], coef = coefs[c];
         const model = (t0, len, dec) => { // synthesise len samples of the resonance bank
           const res = new Float32Array(len), zr = new Float64Array(K).fill(1), zi = new Float64Array(K);
           const cr = md.map((q, k) => dec[k] * Math.cos(w[k])), ci = md.map((q, k) => dec[k] * Math.sin(w[k]));
@@ -549,7 +580,6 @@ const DSP = (() => {
         let nr = 0; for (let t = 0; t < tlen; t++) nr += ns[t] * ns[t]; nr = Math.sqrt(nr / Math.max(1, tlen)) || 1;
         const syn = model(0, tlen, decOut);
         // head: original attack, crossfaded into the model
-        const n = Math.min(slot, seg);
         for (let j = 0; j < Math.min(slot, H + X); j++) {
           const g = j < H ? 1 : 1 - (j - H) / X;
           y[o + j] += x[a + j] * g;
@@ -668,19 +698,34 @@ async function stretchFn(chs, sr, s) {
   }
   return DSP.wsola(chs, s, sr);
 }
-const onsetsFor = (f, p) => p.sliceBy === 't' || p.sliceBy === 'tg'
-  ? DSP.detectOnsets(DSP.mono(f.chs), f.sr, p.sens, { bpm: p.bpm, onGrid: p.sliceBy === 'tg' })
-  : DSP.gridOnsets(f.chs[0].length, f.sr, p.bpm, +p.sliceBy);
+
+// the trimmed region of a file, plus analysis cached per region so it's only ever computed once
+function region(f, reg) {
+  const [a, b] = reg || [0, f.chs[0].length], k = a + ':' + b;
+  if (f.regKey !== k) {
+    const chs = f.chs.map(c => c.subarray(a, b)), mono = DSP.mono(chs);
+    f.regKey = k; f.reg = { chs, mono, nov: DSP.novelty(mono, f.sr), ons: new Map() };
+  }
+  return f.reg;
+}
+function onsetsFor(f, p) {
+  const R = region(f, p.region);
+  if (p.userOns) return p.userOns;
+  if (p.sliceBy === '16' || p.sliceBy === '8') return DSP.gridOnsets(R.mono.length, f.sr, p.bpm, +p.sliceBy);
+  const k = [p.sliceBy, p.sens, p.sliceBy === 'tg' ? p.bpm : ''].join('|');
+  if (!R.ons.has(k)) R.ons.set(k, DSP.detectOnsets(R.mono, f.sr, p.sens, { bpm: p.bpm, onGrid: p.sliceBy === 'tg', nov: R.nov }));
+  return R.ons.get(k);
+}
 
 async function render(f, p) {
-  const s = p.bpm / p.tgt, { chs, sr } = f;
+  const s = p.bpm / p.tgt, sr = f.sr, { chs } = region(f, p.region);
   const ons = p.mode === 'vari' || (p.mode === 'stretch' && !p.sharp) ? null : onsetsFor(f, p);
   let out;
   if (p.mode === 'vari') out = DSP.varispeed(chs, s);
   else if (p.mode === 'stretch') { out = await stretchFn(chs, sr, s); if (p.sharp) out = DSP.sharpenHits(out, chs, ons, s, sr); }
   else if (p.mode === 'slice') out = await DSP.sliceStretch(chs, ons, s, sr, p.fill ? (c, r) => stretchFn(c, sr, r) : null);
   else out = DSP.modalStretch(chs, ons, s, sr, { modes: p.modes, ring: p.ring, noise: p.noise });
-  return { out: out.map(c => c.byteOffset || c.byteLength !== c.buffer.byteLength ? c.slice() : c), ons, engine: ssOK === false ? 'fallback' : 'signalsmith' };
+  return { out: out.map(c => c.byteOffset || c.byteLength !== c.buffer.byteLength ? c.slice() : c), engine: ssOK === false ? 'fallback' : 'signalsmith' };
 }
 
 onmessage = async ({ data: m }) => {
@@ -689,7 +734,7 @@ onmessage = async ({ data: m }) => {
     if (m.op === 'drop') return FILES.delete(m.fid);
     const f = FILES.get(m.fid);
     if (!f) throw new Error('File not loaded');
-    if (m.op === 'tempo') return postMessage({ id: m.id, r: DSP.detectTempo(DSP.mono(f.chs), f.sr, m.opts) });
+    if (m.op === 'tempo') { const R = region(f, m.region); return postMessage({ id: m.id, r: DSP.detectTempo(R.mono, f.sr, { ...m.opts, nov: R.nov }) }); }
     if (m.op === 'onsets') return postMessage({ id: m.id, r: onsetsFor(f, m.p) });
     if (m.op === 'render') { const r = await render(f, m.p); return postMessage({ id: m.id, r }, r.out.map(c => c.buffer)); }
   } catch (e) { postMessage({ id: m.id, err: String((e && e.message) || e) }); }
@@ -708,8 +753,9 @@ const MODES = {
 };
 const SRC = {detect: 'Detect', name: 'Filename', bars: 'Bars', type: 'Type'};
 const MAX_SEC = 600, MIN_BPM = 5, MAX_BPM = 2000;
-let ctx = null, files = [], sel = -1, mode = 'vari', player = null, view = 'orig', dl = null, direct = false;
+let ctx = null, files = [], sel = -1, mode = 'vari', player = null, view = 'orig', dl = null, direct = false, tool = null, zoom = 1, pan = 0;
 let playStart = 0, playDur = 0, playView = 'orig', head = -1, nextId = 1;
+const cv = $('cv'), cx = cv.getContext('2d'), base = document.createElement('canvas'), bx = base.getContext('2d');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const tgt = () => { const v = parseFloat($('tgt').value); return v >= MIN_BPM && v <= MAX_BPM ? v : 172; };
 const r2 = v => Math.round(v * 100) / 100;
@@ -721,15 +767,33 @@ worker.onmessage = ({data}) => { const p = pending.get(data.id); if (!p) return;
 const call = (op, msg = {}, transfer = []) => new Promise((resolve, reject) => { const id = nextId++; pending.set(id, {resolve, reject}); worker.postMessage({id, op, ...msg}, transfer); });
 
 // ---------- settings (remembered on this device) ----------
-const OPT_IDS = ['sliceBy','sens','sharp','gap','modes','ring','noise','lo','hi','snap'];
+const OPT_IDS = ['sliceBy','sens','sharp','gap','modes','ring','noise','lo','hi','snap','magnet'];
 const optVal = id => { const el = $(id); return el.type === 'checkbox' ? el.checked : el.value; };
 function saveOpts() { try { localStorage.setItem('bs2', JSON.stringify({tgt: $('tgt').value, mode, ...Object.fromEntries(OPT_IDS.map(id => [id, optVal(id)]))})); } catch (e) {} }
 try { const o = JSON.parse(localStorage.getItem('bs2') || '{}');
   if (o.tgt) $('tgt').value = o.tgt; if (MODES[o.mode]) mode = o.mode;
   for (const id of OPT_IDS) if (id in o) { const el = $(id); if (el.type === 'checkbox') el.checked = o[id]; else el.value = o[id]; }
 } catch (e) {}
-const P = f => ({bpm: f.bpm, tgt: tgt(), mode: modeOf(f), sliceBy: $('sliceBy').value, sens: +$('sens').value, sharp: $('sharp').checked,
-  fill: $('gap').value === 'fill', modes: +$('modes').value, ring: Math.pow(2, +$('ring').value), noise: +$('noise').value});
+
+// ---------- per-file helpers ----------
+const modeOf = f => f.mode === 'default' ? mode : f.mode;
+const usesHits = m => m === 'slice' || m === 'modal' || (m === 'stretch' && $('sharp').checked);
+const dur = f => (f.region[1] - f.region[0]) / f.sr;
+const outSec = f => dur(f) * f.bpm / tgt();
+const relOns = f => f.userOns.filter(o => o > f.region[0] && o < f.region[1]).map(o => o - f.region[0]);
+// hit settings: only what decides where the hits are
+const onsP = f => f.userOns ? {region: f.region, userOns: relOns(f)} : {region: f.region, sliceBy: $('sliceBy').value, sens: +$('sens').value, bpm: f.bpm};
+// render settings: only what the file's own mode uses, so unrelated tweaks don't throw away finished renders
+function P(f) {
+  const m = modeOf(f), p = {mode: m, bpm: f.bpm, tgt: tgt(), region: f.region};
+  if (m === 'stretch') p.sharp = $('sharp').checked;
+  if (usesHits(m)) Object.assign(p, onsP(f));
+  if (m === 'slice') p.fill = $('gap').value === 'fill';
+  if (m === 'modal') Object.assign(p, {modes: +$('modes').value, ring: Math.pow(2, +$('ring').value), noise: +$('noise').value});
+  return p;
+}
+const keyOf = f => JSON.stringify(P(f));
+const hasOut = f => f.out && f.key === keyOf(f);
 
 $('presets').innerHTML = [160,165,170,172,174,175].map(v => `<button data-v="${v}">${v}</button>`).join('');
 $('modeSeg').innerHTML = Object.entries(MODES).map(([k,[n]]) => `<button data-m="${k}">${n}${k === 'modal' ? '<sup>EXP</sup>' : ''}</button>`).join('');
@@ -749,31 +813,12 @@ $('tHalf').onclick = () => setTgt(tgt() / 2);
 $('tDbl').onclick = () => setTgt(tgt() * 2);
 $('tgt').oninput = changed;
 for (const id of OPT_IDS) $(id).addEventListener(['lo','hi'].includes(id) ? 'change' : 'input', () => {
-  if (['lo','hi','snap'].includes(id)) files.forEach(f => { f.det = null; if (f.src === 'detect' || (f.src === 'name' && !f.nameBpm)) detect(f); });
+  if (['lo','hi','snap'].includes(id)) files.forEach(redetect);
   changed();
 });
-function changed() { files.forEach(f => { f.out = null; f.ons = null; }); syncTop(); saveOpts(); render(); draw(); }
+function changed() { syncTop(); saveOpts(); render(); draw(); }
 
 // ---------- loading + tempo ----------
-async function addFiles(list) {
-  ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
-  for (const file of list) {
-    $('msg').textContent = `Loading ${file.name}…`;
-    try {
-      const buf = await decode(file);
-      const chs = []; for (let c = 0; c < Math.min(2, buf.numberOfChannels); c++) chs.push(buf.getChannelData(c).slice());
-      const f = {fid: nextId++, name: file.name, chs, sr: buf.sampleRate, dur: buf.duration, nameBpm: DSP.bpmFromName(file.name),
-        src: null, bpm: 120, bars: 2, det: null, detecting: false, mode: 'default', out: null, ons: null};
-      f.src = f.nameBpm ? 'name' : 'detect';
-      const copies = chs.map(c => c.slice());
-      await call('load', {fid: f.fid, sr: f.sr, chs: copies}, copies.map(c => c.buffer));
-      files.push(f); if (sel < 0) sel = 0;
-      await detect(f);
-    } catch (e) { $('msg').textContent = `Couldn't read ${file.name}. Try WAV, AIFF or MP3.`; await sleep(1500); }
-  }
-  $('msg').textContent = '';
-  render(); draw();
-}
 // decode at the file's own sample rate (WAV), so nothing gets resampled behind your back
 async function decode(file) {
   const ab = await file.arrayBuffer();
@@ -787,16 +832,36 @@ async function decode(file) {
   if (OAC && rate >= 8000 && rate <= 384000) try { return await new OAC(2, 1, rate).decodeAudioData(ab.slice(0)); } catch (e) {}
   return ctx.decodeAudioData(ab);
 }
+async function addFiles(list) {
+  ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+  for (const file of list) {
+    $('msg').textContent = `Loading ${file.name}…`;
+    try {
+      const buf = await decode(file);
+      const chs = []; for (let c = 0; c < Math.min(2, buf.numberOfChannels); c++) chs.push(buf.getChannelData(c).slice());
+      const f = {fid: nextId++, name: file.name, chs, sr: buf.sampleRate, len: chs[0].length, region: [0, chs[0].length], userOns: null, undo: [],
+        nameBpm: DSP.bpmFromName(file.name), src: null, bpm: 120, bars: 2, det: null, detecting: false, mode: 'default', out: null, ons: null};
+      f.src = f.nameBpm ? 'name' : 'detect';
+      const copies = chs.map(c => c.slice());
+      await call('load', {fid: f.fid, sr: f.sr, chs: copies}, copies.map(c => c.buffer));
+      files.push(f); if (sel < 0) sel = 0;
+      await detect(f);
+    } catch (e) { $('msg').textContent = `Couldn't read ${file.name}. Try WAV, AIFF or MP3.`; await sleep(1500); }
+  }
+  $('msg').textContent = '';
+  render(); draw();
+}
 async function detect(f) {
   if (!f.det && !f.detecting) {
     f.detecting = true; render();
     const lo = +$('lo').value || 80, hi = +$('hi').value || 180;
-    try { f.det = await call('tempo', {fid: f.fid, opts: {lo: Math.min(lo, hi), hi: Math.max(lo, hi), loopDur: $('snap').checked ? f.dur : 0}}); }
+    try { f.det = await call('tempo', {fid: f.fid, region: f.region, opts: {lo: Math.min(lo, hi), hi: Math.max(lo, hi), loopDur: $('snap').checked ? dur(f) : 0}}); }
     catch (e) { f.det = {bpm: 120, alts: []}; }
     f.detecting = false;
   }
   resolveSrc(f); render(); draw();
 }
+function redetect(f) { f.det = null; if (f.src === 'detect' || (f.src === 'name' && !f.nameBpm)) detect(f); else resolveSrc(f); }
 function resolveSrc(f) {
   f.note = '';
   if (f.src === 'detect' || (f.src === 'name' && !f.nameBpm)) {
@@ -804,43 +869,45 @@ function resolveSrc(f) {
     f.bpm = f.det.bpm;
     if (f.src === 'name') f.note = 'No tempo in the name, so it was detected.';
   } else if (f.src === 'name') f.bpm = f.nameBpm;
-  else if (f.src === 'bars') f.bpm = r2(f.bars * 240 / f.dur);
-  f.out = null; f.ons = null;
+  else if (f.src === 'bars') f.bpm = r2(f.bars * 240 / dur(f));
 }
 
 // ---------- rendering (in the worker) ----------
-const modeOf = f => f.mode === 'default' ? mode : f.mode;
-const keyOf = f => JSON.stringify(P(f));
-const outSec = f => f.dur * f.bpm / tgt();
 async function processFile(f) {
   const key = keyOf(f);
   if (f.out && f.key === key) return f.out;
   if (outSec(f) > MAX_SEC) throw new Error(`${f.name}: the result would be ${(outSec(f) / 60).toFixed(1)} minutes long. The limit is 10.`);
   if (f.job && f.jobKey === key) return f.job;
   f.jobKey = key;
-  f.job = call('render', {fid: f.fid, p: P(f)}).then(r => {
-    if (f.jobKey === key) { f.out = r.out; f.key = key; if (r.ons) f.ons = r.ons; f.engine = r.engine; }
+  f.job = call('render', {fid: f.fid, p: JSON.parse(key)}).then(r => {
+    if (f.jobKey === key) { f.out = r.out; f.key = key; f.engine = r.engine; }
     return r.out;
   }).finally(() => { if (f.jobKey === key) f.job = null; });
   return f.job;
 }
-async function ensureOnsets(f) {
-  const m = modeOf(f); if (m === 'vari' || (m === 'stretch' && !$('sharp').checked) || f.ons || f.onsJob) return;
-  f.onsJob = true;
-  try { f.ons = await call('onsets', {fid: f.fid, p: P(f)}); } catch (e) {}
-  f.onsJob = false; draw();
+// hit positions for the screen, absolute samples (region start excluded)
+function hitsAbs(f) {
+  if (f.userOns) return f.userOns.filter(o => o > f.region[0] && o < f.region[1]);
+  const k = JSON.stringify(onsP(f));
+  if (f.onsKey === k && f.ons) return f.ons.filter(o => o > 0).map(o => o + f.region[0]);
+  if (f.onsJobKey !== k) {
+    f.onsJobKey = k;
+    call('onsets', {fid: f.fid, p: onsP(f)}).then(o => { if (f.onsJobKey === k) { f.ons = o; f.onsKey = k; draw(); } }).catch(() => {});
+  }
+  return null;
 }
 const outName = f => f.name.replace(/\.[^.]+$/, '').replace(/[\s_-]*\d{2,3}(\.\d+)?\s*bpm/i, '') + `_${r2(tgt())}bpm_${modeOf(f)}.wav`;
 
 // ---------- file list ----------
 function render() {
   $('files').innerHTML = files.map((f, i) => {
-    const s = f.bpm / tgt(), st = 12 * Math.log2(tgt() / f.bpm), m = modeOf(f), long = outSec(f) > MAX_SEC;
+    const st = 12 * Math.log2(tgt() / f.bpm), m = modeOf(f), long = outSec(f) > MAX_SEC;
     const pitch = m === 'vari' ? ` · pitch <b>${st >= 0 ? '+' : ''}${st.toFixed(2)} st</b>` : ' · pitch unchanged';
     const alts = f.det && f.src !== 'bars' ? f.det.alts.filter(a => Math.abs(a / f.bpm - 1) > 0.01) : [];
+    const trimmed = f.region[0] > 0 || f.region[1] < f.len;
     return `<article class="f${i === sel ? ' sel' : ''}" data-i="${i}">
       <div class="fh"><button class="fn" data-act="sel">${esc(f.name)}</button>
-        <span class="meta">${f.dur.toFixed(2)} s · ≈${(f.dur * f.bpm / 240).toFixed(2)} bars</span></div>
+        <span class="meta">${dur(f).toFixed(2)} s · ≈${(dur(f) * f.bpm / 240).toFixed(2)} bars</span></div>
       <div class="row"><span class="lbl" style="margin:0">Input tempo from</span>
         <select data-act="src" aria-label="Input tempo source">${Object.entries(SRC).map(([k, n]) => `<option value="${k}"${k === f.src ? ' selected' : ''}>${n}</option>`).join('')}</select>
         ${f.src === 'bars' ? `<select data-act="bars" aria-label="Length in bars">${[0.5,1,2,3,4,8,16,32].map(b => `<option${b === f.bars ? ' selected' : ''}>${b}</option>`).join('')}</select><span class="meta">bars</span>` : ''}
@@ -849,6 +916,7 @@ function render() {
       ${f.detecting ? '<span class="meta">Detecting tempo…</span>' : alts.length ? `<div class="row"><span class="meta">Could also be</span>${alts.map(a => `<button class="alt" data-act="alt" data-v="${a}">${a}</button>`).join('')}</div>` : ''}
       <div class="row"><select data-act="mode" aria-label="Mode for this file"><option value="default"${f.mode === 'default' ? ' selected' : ''}>Default (${MODES[mode][0]})</option>${Object.entries(MODES).map(([k, [n]]) => `<option value="${k}"${f.mode === k ? ' selected' : ''}>${n}</option>`).join('')}</select>
         <span class="res">${f.bpm} → <b>${r2(tgt())}</b> BPM · ${outSec(f).toFixed(2)} s${pitch}</span></div>
+      ${trimmed || f.userOns ? `<span class="meta">${trimmed ? `Trimmed to ${(f.region[0] / f.sr).toFixed(3)}–${(f.region[1] / f.sr).toFixed(3)} s` : ''}${trimmed && f.userOns ? ' · ' : ''}${f.userOns ? `Using your ${relOns(f).length} edited hits` : ''}</span>` : ''}
       ${long ? `<span class="warn">Too long: the result would be ${(outSec(f) / 60).toFixed(1)} min. The limit is 10 min.</span>` : ''}
       ${f.note ? `<span class="meta">${esc(f.note)}</span>` : ''}
       ${f.engine === 'fallback' && m !== 'vari' ? '<span class="meta">The studio stretch engine couldn\'t load here, so a simpler one was used.</span>' : ''}
@@ -858,20 +926,21 @@ function render() {
   const has = files.length > 0;
   $('saveAll').disabled = !has || !(dl || direct);
   $('saveAll').textContent = direct ? 'Save all as WAVs' : 'Save all as zip';
-  for (const id of ['pOrig','pRes','pStop']) $(id).disabled = !has;
+  for (const id of ['pOrig','pRes','pStop','eHits','eTrim']) $(id).disabled = !has;
   $('empty').style.display = has ? 'none' : '';
+  renderTools();
 }
 $('files').addEventListener('click', e => {
   const el = e.target.closest('[data-act]'), card = e.target.closest('.f'); if (!card) return;
   const i = +card.dataset.i, f = files[i], act = el && el.dataset.act;
-  if (sel !== i) { sel = i; view = 'orig'; render(); draw(); }
+  if (sel !== i) { sel = i; view = 'orig'; zoom = 1; pan = 0; render(); draw(); }
   if (act === 'half' || act === 'dbl') setBpm(f, f.bpm * (act === 'dbl' ? 2 : 0.5));
   if (act === 'alt') setBpm(f, +el.dataset.v);
   if (act === 'play') play('res');
   if (act === 'save') saveFiles([f]);
-  if (act === 'del') { call('drop', {fid: f.fid}).catch(() => {}); files.splice(i, 1); sel = Math.min(sel, files.length - 1); stop(); render(); draw(); }
+  if (act === 'del') { call('drop', {fid: f.fid}).catch(() => {}); files.splice(i, 1); sel = Math.min(sel, files.length - 1); if (!files.length) tool = null; stop(); render(); draw(); }
 });
-function setBpm(f, v) { f.src = 'type'; f.bpm = r2(v); f.out = null; f.ons = null; render(); draw(); }
+function setBpm(f, v) { f.src = 'type'; f.bpm = r2(v); render(); draw(); }
 $('files').addEventListener('change', e => {
   const el = e.target.closest('[data-act]'), card = e.target.closest('.f'); if (!el || !card) return;
   const f = files[+card.dataset.i], act = el.dataset.act;
@@ -879,8 +948,123 @@ $('files').addEventListener('change', e => {
   if (act === 'bars') { f.bars = +el.value; resolveSrc(f); }
   if (act === 'bpm') { const v = parseFloat(el.value); if (v >= 20 && v <= 400) return setBpm(f, v); }
   if (act === 'mode') f.mode = el.value;
-  f.out = null; f.ons = null; render(); draw();
+  render(); draw();
 });
+
+// ---------- editing: hits and trim / downbeat ----------
+// snap a rough finger position to the foot of the nearest attack (±15 ms)
+function snapAttack(f, pos) {
+  if (!$('magnet').checked) return Math.round(pos);
+  const sr = f.sr, w = Math.round(0.015 * sr), D = Math.max(8, Math.round(0.001 * sr)), a0 = Math.max(1, Math.round(pos) - w - D), a1 = Math.min(f.len - 1, Math.round(pos) + w);
+  const x = i => f.chs.length > 1 ? (f.chs[0][i] + f.chs[1][i]) / 2 : f.chs[0][i];
+  const env = new Float32Array(a1 - a0 + 1), sm = Math.exp(-1 / (0.0005 * sr)); let y = 0;
+  for (let i = a0; i <= a1; i++) { const v = Math.abs(x(i) - x(i - 1)); y = v > y ? v : y * sm; env[i - a0] = y; }
+  let bp = D, bd = -Infinity;
+  for (let i = D; i < env.length; i++) { const d = env[i] - env[i - D]; if (d > bd) { bd = d; bp = i; } }
+  if (bd <= 0) return Math.round(pos);
+  let mn = Infinity, mi = bp; for (let i = Math.max(0, bp - w); i <= bp; i++) if (env[i] < mn) { mn = env[i]; mi = i; }
+  const thr = mn + 0.04 * (env[bp] - mn); let p = bp; while (p > mi && env[p - 1] > thr) p--;
+  return a0 + p;
+}
+const snapshot = f => f.undo.push({region: [...f.region], userOns: f.userOns && [...f.userOns]});
+function regionChanged(f) { if (f.src === 'bars') resolveSrc(f); else redetect(f); render(); draw(); }
+const TOOLS = {
+  hits: {hint: 'Tap empty space to add a hit, drag a hit to move it, tap a hit to delete it. New and moved hits snap to the nearest attack.',
+    btns: [['undo', 'Undo'], ['resetHits', 'Use detected hits']]},
+  trim: {hint: 'Drag the start line onto the downbeat and the end line to the loop end. Everything outside is left out of the result.',
+    btns: [['undo', 'Undo'], ['firstSound', 'Start at first sound'], ['fitBars', 'End on whole bars'], ['resetTrim', 'Reset trim']]}
+};
+function renderTools() {
+  $('eHits').setAttribute('aria-pressed', tool === 'hits'); $('eTrim').setAttribute('aria-pressed', tool === 'trim');
+  $('screen').classList.toggle('editing', !!tool && files.length > 0);
+  $('editBar').hidden = !tool || !files.length;
+  if (!tool || !files.length) return;
+  const f = files[sel];
+  $('editHint').textContent = TOOLS[tool].hint;
+  $('editBtns').innerHTML = TOOLS[tool].btns.map(([k, n]) => `<button data-e="${k}"${k === 'undo' && !f.undo.length ? ' disabled' : ''}${k === 'resetHits' && !f.userOns ? ' disabled' : ''}>${n}</button>`).join('')
+    + `<label class="chk meta"><input id="magnetQ" type="checkbox"${$('magnet').checked ? ' checked' : ''}> Snap to attacks</label>`
+    + `<div class="row" style="width:100%"><span class="meta">Zoom</span><button data-e="zout" aria-label="Zoom out"${zoom <= 1 ? ' disabled' : ''}>−</button><span class="meta">×${zoom}</span><button data-e="zin" aria-label="Zoom in"${zoom >= 32 ? ' disabled' : ''}>+</button>`
+    + (zoom > 1 ? `<input id="panQ" type="range" min="0" max="1" step="0.001" value="${pan}" aria-label="Scroll the zoomed view" style="flex:1;accent-color:var(--acc)">` : '') + '</div>';
+}
+const setTool = t => { tool = tool === t ? null : t; if (tool) view = 'orig'; else { zoom = 1; pan = 0; } render(); draw(); };
+$('eHits').onclick = () => setTool('hits');
+$('eTrim').onclick = () => setTool('trim');
+$('editBtns').addEventListener('change', e => { if (e.target.id === 'magnetQ') { $('magnet').checked = e.target.checked; saveOpts(); } });
+$('editBtns').addEventListener('input', e => { if (e.target.id === 'panQ') { pan = +e.target.value; draw(); } });
+$('editBtns').addEventListener('click', e => {
+  const k = e.target.closest('[data-e]')?.dataset.e, f = files[sel]; if (!k || !f) return;
+  if (k === 'zin' || k === 'zout') { const [v0, v1] = viewWin(f), c = (v0 + v1) / 2; zoom = k === 'zin' ? Math.min(32, zoom * 2) : Math.max(1, zoom / 2); pan = zoomPanFor(f, c); renderTools(); return draw(); }
+  if (k === 'undo') { const u = f.undo.pop(); if (!u) return; const reg = u.region.join() !== f.region.join(); f.region = u.region; f.userOns = u.userOns; if (reg) return regionChanged(f); }
+  if (k === 'resetHits') { snapshot(f); f.userOns = null; }
+  if (k === 'resetTrim') { snapshot(f); f.region = [0, f.len]; return regionChanged(f); }
+  if (k === 'firstSound') {
+    snapshot(f); let pk = 0; const x = f.chs[0];
+    for (let i = 0; i < f.len; i++) pk = Math.max(pk, Math.abs(x[i]));
+    let i = 0; while (i < f.region[1] - 1 && Math.abs(x[i]) < pk * 0.03) i++;
+    f.region = [Math.min(snapAttack(f, i), f.region[1] - Math.round(0.05 * f.sr)), f.region[1]]; return regionChanged(f);
+  }
+  if (k === 'fitBars') {
+    snapshot(f); const bar = 240 / f.bpm * f.sr; let bars = Math.max(1, Math.round((f.region[1] - f.region[0]) / bar));
+    while (bars > 1 && f.region[0] + bars * bar > f.len + 0.01 * f.sr) bars--; // 10 ms of slack for rounding
+    f.region = [f.region[0], Math.min(f.len, Math.round(f.region[0] + bars * bar))]; return regionChanged(f);
+  }
+  render(); draw();
+});
+// the part of the file on screen: everything, or a zoomed window while editing
+function viewWin(f) {
+  if (!tool || zoom <= 1) return [0, f.len];
+  const span = f.len / zoom, a = pan * (f.len - span);
+  return [a, a + span];
+}
+const zoomPanFor = (f, centre) => { const span = f.len / zoom; return zoom <= 1 ? 0 : Math.max(0, Math.min(1, (centre - span / 2) / (f.len - span))); };
+// pointer editing on the screen
+let drag = null;
+const pxToS = (f, px) => { const [v0, v1] = viewWin(f); return Math.max(0, Math.min(f.len - 1, v0 + px / cv.clientWidth * (v1 - v0))); };
+const sToPx = (f, s) => { const [v0, v1] = viewWin(f); return (s - v0) / (v1 - v0) * cv.clientWidth; };
+cv.addEventListener('pointerdown', e => {
+  const f = files[sel]; if (!tool || !f) return;
+  e.preventDefault(); cv.setPointerCapture(e.pointerId);
+  const px = e.offsetX; snapshot(f);
+  if (tool === 'trim') {
+    const which = Math.abs(px - sToPx(f, f.region[0])) <= Math.abs(px - sToPx(f, f.region[1])) ? 0 : 1;
+    drag = {type: 'trim', which, x0: px, moved: false};
+  } else {
+    if (!f.userOns) { const h = hitsAbs(f); if (!h) { f.undo.pop(); return; } f.userOns = h.slice(); }
+    let best = -1, bd = 14;
+    f.userOns.forEach((o, i) => { const d = Math.abs(sToPx(f, o) - px); if (d < bd) { bd = d; best = i; } });
+    if (best >= 0) { const ps = f.userOns.map(o => sToPx(f, o)).sort((a, b) => a - b), q = sToPx(f, f.userOns[best]), j = ps.indexOf(q);
+      const gap = Math.min(j > 0 ? q - ps[j - 1] : 99, j < ps.length - 1 ? ps[j + 1] - q : 99); if (bd > Math.max(4, gap / 3)) best = -1; }
+    if (best >= 0) drag = {type: 'hit', idx: best, x0: px, moved: false};
+    else { f.userOns.push(snapAttack(f, pxToS(f, px))); drag = {type: 'hit', idx: f.userOns.length - 1, x0: px, moved: true, added: true}; }
+  }
+  draw();
+});
+cv.addEventListener('pointermove', e => {
+  const f = files[sel]; if (!drag || !f) return;
+  if (Math.abs(e.offsetX - drag.x0) > 6) drag.moved = true;
+  if (!drag.moved) return;
+  const s = pxToS(f, e.offsetX), minLen = Math.round(0.05 * f.sr);
+  if (drag.type === 'trim') {
+    if (drag.which === 0) f.region = [Math.round(Math.min(s, f.region[1] - minLen)), f.region[1]];
+    else f.region = [f.region[0], Math.round(Math.max(s, f.region[0] + minLen))];
+  } else if (!drag.added) f.userOns[drag.idx] = Math.round(s);
+  draw();
+});
+const endDrag = () => {
+  const f = files[sel]; if (!drag || !f) { drag = null; return; }
+  const d = drag; drag = null;
+  if (d.type === 'trim') {
+    if (!d.moved) { f.undo.pop(); return draw(); }
+    if (d.which === 0) f.region = [Math.min(snapAttack(f, f.region[0]), f.region[1] - Math.round(0.05 * f.sr)), f.region[1]];
+    return regionChanged(f);
+  }
+  if (!d.moved) f.userOns.splice(d.idx, 1);            // tap on a hit = delete
+  else if (!d.added) f.userOns[d.idx] = snapAttack(f, f.userOns[d.idx]);
+  f.userOns = [...new Set(f.userOns)].sort((a, b) => a - b);
+  render(); draw();
+};
+cv.addEventListener('pointerup', endDrag);
+cv.addEventListener('pointercancel', endDrag);
 
 // ---------- playback ----------
 function stop() { if (player) { try { player.stop(); } catch (e) {} player = null; } }
@@ -889,7 +1073,7 @@ async function play(which) {
   ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
   try { await ctx.resume(); } catch (e) {}
   stop();
-  let chs = f.chs;
+  let chs = f.chs.map(c => c.subarray(f.region[0], f.region[1]));
   if (which === 'res') {
     $('msg').textContent = 'Rendering…';
     try { chs = await processFile(f); } catch (e) { $('msg').textContent = e.message; return; }
@@ -910,50 +1094,74 @@ async function play(which) {
   node.connect(ctx.destination); node.start();
   node.onended = () => { if (player === node) player = null; };
   player = node; playStart = ctx.currentTime; playDur = b.duration; playView = which;
-  view = which; render(); draw(); requestAnimationFrame(anim);
+  if (!tool) view = which;
+  render(); draw(); requestAnimationFrame(anim);
 }
 $('pOrig').onclick = () => play('orig');
 $('pRes').onclick = () => play('res');
 $('pStop').onclick = () => { stop(); draw(); };
 for (const id of ['tLoop','tClick']) $(id).onclick = e => { const b = e.currentTarget; b.setAttribute('aria-pressed', b.getAttribute('aria-pressed') !== 'true'); };
 
-// ---------- screen ----------
-const cv = $('cv'), cx = cv.getContext('2d');
+// ---------- screen: the waveform is painted once into a cache; playback only moves a line over it ----------
+let baseKey = '', info = '';
 function anim() {
   if (!player || !ctx) { head = -1; draw(); return; }
   const t = ctx.currentTime - playStart;
   head = player.loop ? (t % playDur) / playDur : Math.min(1, t / playDur);
   draw(); requestAnimationFrame(anim);
 }
-function draw() {
-  const W = cv.clientWidth, H = cv.clientHeight, dpr = window.devicePixelRatio || 1;
-  cv.width = W * dpr; cv.height = H * dpr; cx.setTransform(dpr, 0, 0, dpr, 0, 0); cx.clearRect(0, 0, W, H);
-  const f = files[sel];
-  $('scrName').textContent = f ? f.name : '';
-  if (!f) { $('scrInfo').textContent = ''; return; }
-  const showRes = view === 'res' && f.out, chs = showRes ? f.out : f.chs, x = chs[0], n = x.length;
-  const bpm = showRes ? tgt() : f.bpm, m = modeOf(f);
-  let info = `${showRes ? 'Result' : 'Original'} · ${r2(bpm)} BPM`;
-  const top = 30, h = H - top - 10, mid = top + h / 2, beat = 60 / bpm * f.sr;
-  if (beat / n * W > 3) for (let k = 0; k * beat < n; k++) { cx.fillStyle = k % 4 ? '#ffffff14' : '#ffffff38'; cx.fillRect(Math.round(k * beat / n * W), top, 1, h); }
-  cx.fillStyle = '#cfe9dc';
-  const per = n / W;
+function paintBase(f, W, H, showRes) {
+  bx.clearRect(0, 0, W, H);
+  const x = showRes ? f.out[0] : f.chs[0], n = x.length, m = modeOf(f);
+  const top = 30, h = H - top - 10, mid = top + h / 2;
+  // original view shows the whole file (or the zoomed window); trimmed-out parts are dimmed
+  const [ra, rb] = showRes ? [0, n] : f.region, [v0, v1] = showRes ? [0, n] : viewWin(f), span = v1 - v0;
+  const X = s => (s - v0) / span * W;
+  const bpm = showRes ? tgt() : f.bpm, beat = 60 / bpm * f.sr;
+  if (beat / span * W > 3) for (let k = 0; ra + k * beat < rb; k++) { const px = X(ra + k * beat); if (px < 0 || px > W) continue; bx.fillStyle = k % 4 ? '#ffffff14' : '#ffffff38'; bx.fillRect(Math.round(px), top, 1, h); }
+  bx.fillStyle = '#cfe9dc';
+  const per = span / W;
   for (let px = 0; px < W; px++) {
-    let lo = 0, hi = 0; const a = Math.floor(px * per), b = Math.min(n, Math.floor((px + 1) * per));
+    let lo = 0, hi = 0; const a = Math.floor(v0 + px * per), b = Math.min(n, Math.max(a + 1, Math.floor(v0 + (px + 1) * per)));
     for (let i = a; i < b; i += Math.max(1, (b - a) >> 6)) { const v = x[i]; if (v < lo) lo = v; if (v > hi) hi = v; }
-    cx.fillRect(px, mid - hi * h / 2, 1, Math.max(1, (hi - lo) * h / 2));
+    bx.fillRect(px, mid - hi * h / 2, 1, Math.max(1, (hi - lo) * h / 2));
   }
-  if (m !== 'vari' && !(m === 'stretch' && !$('sharp').checked)) {
-    if (!f.ons) ensureOnsets(f);
-    else {
-      const sc = showRes ? f.bpm / tgt() : 1, total = showRes ? n : f.chs[0].length;
-      cx.fillStyle = '#ff5a2e';
-      for (const o of f.ons) { const px = Math.round(o * sc / total * W); cx.fillRect(px, top, 2, h); cx.fillRect(px, top, 7, 4); }
-      info += ` · ${f.ons.length} hits`;
+  info = `${showRes ? 'Result · ' : ''}${r2(bpm)} BPM`;
+  if (!showRes) {
+    bx.fillStyle = '#000000a8';
+    bx.fillRect(0, 0, Math.max(0, X(ra)), H); bx.fillRect(X(rb), 0, Math.max(0, W - X(rb)), H);
+  }
+  if (tool === 'hits' || usesHits(m)) {
+    const hits = hitsAbs(f);
+    if (hits) {
+      const sc = showRes ? f.bpm / tgt() : 1, off = showRes ? f.region[0] : 0;
+      bx.fillStyle = '#ff5a2e';
+      for (const o of [f.region[0], ...hits]) { const px = Math.round(X((o - off) * sc)); if (px < -2 || px > W) continue; bx.fillRect(px, top, 2, h); bx.fillRect(px, top, 7, 4); }
+      info += ` · ${hits.length + 1} hits${f.userOns ? ', edited' : ''}`;
     }
   }
+  if (tool === 'trim' && !showRes) {
+    bx.fillStyle = '#ffffff';
+    for (const [i, s] of f.region.entries()) { const px = Math.round(X(s)); bx.fillRect(px - 1, top - 6, 3, h + 12); bx.fillRect(i ? px - 14 : px, H / 2 - 14, 14, 28); }
+  }
+  if (tool && zoom > 1) info += ` · ×${zoom}`;
+}
+function draw() {
+  const W = cv.clientWidth, H = cv.clientHeight, dpr = window.devicePixelRatio || 1, f = files[sel];
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = base.width = Math.round(W * dpr); cv.height = base.height = Math.round(H * dpr); baseKey = ''; }
+  cx.setTransform(1, 0, 0, 1, 0, 0); cx.clearRect(0, 0, cv.width, cv.height);
+  $('scrName').textContent = f ? f.name : '';
+  if (!f) { $('scrInfo').textContent = ''; return; }
+  const showRes = !tool && view === 'res' && hasOut(f), m = modeOf(f);
+  const hitsKey = tool === 'hits' || usesHits(m) ? (f.userOns ? f.userOns.join() : JSON.stringify(onsP(f)) + (f.onsKey || '')) : '';
+  const k = [f.fid, showRes && f.key, W, H, dpr, f.region.join(), viewWin(f).join(), f.bpm, tgt(), m, tool, hitsKey, $('sharp').checked].join('|');
+  if (k !== baseKey) { bx.setTransform(dpr, 0, 0, dpr, 0, 0); paintBase(f, W, H, showRes); baseKey = k; }
+  cx.drawImage(base, 0, 0);
   $('scrInfo').textContent = info;
-  if (head >= 0 && playView === view) { cx.fillStyle = '#ffffff'; cx.fillRect(Math.round(head * W), top - 4, 2, h + 8); }
+  if (head >= 0 && (playView === 'res') === showRes) {
+    const px = showRes ? head * W : sToPx(f, f.region[0] + head * (f.region[1] - f.region[0]));
+    cx.fillStyle = '#ffffff'; cx.fillRect(Math.round(px * dpr), 26 * dpr, 2 * dpr, (H - 32) * dpr);
+  }
 }
 new ResizeObserver(() => draw()).observe($('screen'));
 
