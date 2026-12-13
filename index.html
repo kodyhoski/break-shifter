@@ -141,6 +141,8 @@ summary{min-height:44px;display:flex;align-items:center;cursor:pointer;font-weig
         <input id="sens" type="range" min="0.1" max="0.95" step="0.05" value="0.7"></div>
       <label class="chk"><input id="magnet" type="checkbox" checked> Edited hits and trim lines snap to the nearest attack</label>
       <h3>Stretch</h3>
+      <div><label class="lbl" for="engine">Engine (also used to fill slice tails)</label>
+        <select id="engine"><option value="auto">Auto: phase-gradient for big stretches</option><option value="ss">Signalsmith: crisp drums, fast</option><option value="pghi">Phase-gradient: purest tones at any stretch</option></select></div>
       <label class="chk"><input id="sharp" type="checkbox" checked> Keep the original hits sharp</label>
       <h3>Slice</h3>
       <div><label class="lbl" for="gap">When slowing down</label>
@@ -163,7 +165,7 @@ summary{min-height:44px;display:flex;align-items:center;cursor:pointer;font-weig
     <button class="go" id="saveAll" disabled>Save all</button>
     <span id="msg"></span>
   </div>
-  <p class="meta">Stretch mode uses Signalsmith Stretch (MIT licence, © Signalsmith Audio Ltd).</p>
+  <p class="meta">Stretch engines: Signalsmith Stretch (MIT licence, © Signalsmith Audio Ltd) and a phase-gradient vocoder after Průša &amp; Holighaus, "Phase Vocoder Done Right" (2017).</p>
 </div>
 
 <script id="dsp">
@@ -688,10 +690,136 @@ async function ssStretch(chs, sr, s) {
 
 </script>
 <script type="text/plain" id="wk">
+// ===== Phase-gradient heap integration time stretch ("Phase Vocoder Done Right", Průša & Holighaus) =====
+// Own implementation from the paper. Phase derivatives come from reassignment windows (exact at each frame),
+// phases are rebuilt by integrating them along the loudest paths first, so no peak picking or transient detection.
+const PGHI = (() => {
+  const TW = new Map();
+  function fft(re, im) { // in-place radix-2 with cached twiddle tables
+    const n = re.length;
+    let t = TW.get(n);
+    if (!t) { t = { c: new Float64Array(n / 2), s: new Float64Array(n / 2) }; for (let i = 0; i < n / 2; i++) { t.c[i] = Math.cos(-2 * Math.PI * i / n); t.s[i] = Math.sin(-2 * Math.PI * i / n); } TW.set(n, t); }
+    for (let i = 1, j = 0; i < n; i++) { let bit = n >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit; if (i < j) { let x = re[i]; re[i] = re[j]; re[j] = x; x = im[i]; im[i] = im[j]; im[j] = x; } }
+    for (let len = 2; len <= n; len <<= 1) {
+      const h = len >> 1, step = n / len;
+      for (let i = 0; i < n; i += len) for (let k = 0; k < h; k++) {
+        const cr = t.c[k * step], ci = t.s[k * step], p = i + k, q = p + h;
+        const tr = re[q] * cr - im[q] * ci, ti = re[q] * ci + im[q] * cr;
+        re[q] = re[p] - tr; im[q] = im[p] - ti; re[p] += tr; im[p] += ti;
+      }
+    }
+  }
+  // max-heap on magnitude; items are encoded as (frame flag, bin)
+  function Heap(cap) {
+    const key = new Float64Array(cap), val = new Int32Array(cap); let n = 0;
+    return {
+      size() { return n; }, clear() { n = 0; },
+      push(k, v) { let i = n++; while (i > 0) { const p = (i - 1) >> 1; if (key[p] >= k) break; key[i] = key[p]; val[i] = val[p]; i = p; } key[i] = k; val[i] = v; },
+      pop() { const top = val[0], lk = key[--n], lv = val[n]; let i = 0;
+        for (;;) { let c = 2 * i + 1; if (c >= n) break; if (c + 1 < n && key[c + 1] > key[c]) c++; if (key[c] <= lk) break; key[i] = key[c]; val[i] = val[c]; i = c; }
+        key[i] = lk; val[i] = lv; return top; }
+    };
+  }
+
+  function stretch(chs, sr, s, { N = 0, overlap = 4 } = {}) {
+    const nc = chs.length, inLen = chs[0].length, outLen = Math.max(1, Math.round(inLen * s));
+    if (!N) { N = 512; while (N < 0.046 * sr) N <<= 1; }
+    const H = N / overlap, B = N / 2 + 1, TWO_PI = 2 * Math.PI;
+    // windows: Hann, its derivative, and time-weighted Hann (time measured from the frame centre)
+    const w = new Float64Array(N), dw = new Float64Array(N), tw = new Float64Array(N);
+    for (let i = 0; i < N; i++) { const t = i - N / 2; w[i] = 0.5 + 0.5 * Math.cos(TWO_PI * t / N); dw[i] = -Math.PI / N * Math.sin(TWO_PI * t / N); tw[i] = t * w[i]; }
+    let wss = 0; for (let i = 0; i < N; i += H) wss += w[i] * w[i]; // overlap-add gain of analysis*synthesis window
+    for (let i = 1; i < H; i++) { /* constant for Hann at overlap>=4 */ }
+    const frames = Math.ceil(outLen / H) + 2;
+    const out = chs.map(() => new Float64Array(outLen + N));
+    const mono = new Float64Array(inLen);
+    for (const c of chs) for (let i = 0; i < inLen; i++) mono[i] += c[i] / nc;
+    // per-frame buffers
+    const re = new Float64Array(N), im = new Float64Array(N), cre = chs.map(() => new Float64Array(B)), cim = chs.map(() => new Float64Array(B));
+    const mag = [new Float64Array(B), new Float64Array(B)], ifr = [new Float64Array(B), new Float64Array(B)], ph = [new Float64Array(B), new Float64Array(B)];
+    const gd = new Float64Array(B), Xr = new Float64Array(B), Xi = new Float64Array(B), done = new Uint8Array(B), heap = Heap(4 * B + 8);
+    let maxMag = 1e-12, cur = 0;
+    // a frame centred on input sample `pos`; time-reversed indexing puts the centre at index 0 (zero-phase frames)
+    // load a windowed frame centred on input sample `pos`, fftshifted so the centre sits at index 0 (zero-phase frames)
+    const load = (dst, x, pos, win) => { const st = pos - N / 2, h = N / 2;
+      if (st >= 0 && st + N <= inLen) { for (let j = 0; j < h; j++) { dst[j + h] = x[st + j] * win[j]; dst[j] = x[st + j + h] * win[j + h]; } return; }
+      for (let j = 0; j < N; j++) { const p = st + j; dst[(j + h) & (N - 1)] = p >= 0 && p < inLen ? x[p] * win[j] : 0; } };
+    const rot = j => (j + N / 2) % N; // fftshift
+    for (let n = 0; n < frames; n++) {
+      const pos = Math.round(n * H / s), prev = cur; cur ^= 1; // swap frame buffers
+      // 1) one packed FFT gives both channels (L real, R imag); mid = their average (linearity)
+      const L = chs[0], R = chs[nc - 1];
+      load(re, L, pos, w); load(im, R, pos, w);
+      fft(re, im);
+      for (let k = 0; k < B; k++) {
+        const k2 = (N - k) % N;
+        cre[0][k] = 0.5 * (re[k] + re[k2]); cim[0][k] = 0.5 * (im[k] - im[k2]);
+        cre[nc - 1][k] = 0.5 * (im[k] + im[k2]); cim[nc - 1][k] = -0.5 * (re[k] - re[k2]);
+      }
+      // the two reassignment spectra of the mid signal, packed in one FFT (dw real, tw imag)
+      load(re, mono, pos, dw); load(im, mono, pos, tw);
+      fft(re, im);
+      const M = mag[cur], W = ifr[cur];
+      for (let k = 0; k < B; k++) {
+        const k2 = (N - k) % N;
+        const Ar = 0.5 * (re[k] + re[k2]), Ai = 0.5 * (im[k] - im[k2]), Tr = 0.5 * (im[k] + im[k2]), Ti = -0.5 * (re[k] - re[k2]);
+        const xr = 0.5 * (cre[0][k] + cre[nc - 1][k]), xi = 0.5 * (cim[0][k] + cim[nc - 1][k]), m2 = xr * xr + xi * xi + 1e-30;
+        Xr[k] = xr; Xi[k] = xi; M[k] = Math.sqrt(m2);
+        // instantaneous frequency (rad/sample) and local group delay (samples from frame centre)
+        W[k] = TWO_PI * k / N - (Ai * xr - Ar * xi) / m2;
+        gd[k] = (Tr * xr + Ti * xi) / m2;
+        if (M[k] > maxMag) maxMag = M[k];
+      }
+      // 2) phase by heap integration: from last frame along time, then outward along frequency
+      let fmax = 0; for (let k = 0; k < B; k++) if (M[k] > fmax) fmax = M[k];
+      // bins more than 60 dB below this frame's peak don't need integrated phase
+      const P = ph[cur], PP = ph[prev], MP = mag[prev], WP = ifr[prev], tol = Math.max(maxMag * 1e-5, fmax * 1e-3);
+      done.fill(0); heap.clear();
+      let remaining = 0;
+      const aph = k => Math.atan2(Xi[k], Xr[k]);
+      for (let k = 0; k < B; k++) { if (M[k] > tol) remaining++; else { done[k] = 1; P[k] = aph(k); } }
+      if (n > 0) for (let k = 0; k < B; k++) if (MP[k] > tol) heap.push(MP[k], k + B); // previous-frame bins
+      while (remaining > 0) {
+        if (heap.size() === 0) { // a fresh event with nothing to grow from: seed it with its own phase
+          let bk = -1, bm = -1; for (let k = 0; k < B; k++) if (!done[k] && M[k] > bm) { bm = M[k]; bk = k; }
+          P[bk] = aph(bk); done[bk] = 1; remaining--; heap.push(M[bk], bk); continue;
+        }
+        const v = heap.pop();
+        if (v >= B) { const k = v - B; // time step from the previous frame
+          if (!done[k]) { P[k] = PP[k] + H * 0.5 * (WP[k] + W[k]); done[k] = 1; remaining--; heap.push(M[k], k); }
+        } else { const k = v; // frequency step to neighbours in this frame
+          if (k > 0 && !done[k - 1]) { const j = k - 1; P[j] = P[k] + TWO_PI / N * 0.5 * (gd[k] + gd[j]); done[j] = 1; remaining--; heap.push(M[j], j); }
+          if (k < B - 1 && !done[k + 1]) { const j = k + 1; P[j] = P[k] - TWO_PI / N * 0.5 * (gd[k] + gd[j]); done[j] = 1; remaining--; heap.push(M[j], j); }
+        }
+      }
+      // 3) synthesis: each channel keeps its own magnitude and its offset from the mid phase (stereo image intact);
+      //    rotation u = e^{iP} · conj(Xmid)/|Xmid| done as a complex multiply. Both channels share one inverse FFT.
+      for (let k = 0; k < B; k++) {
+        const c = Math.cos(P[k]), sn = Math.sin(P[k]), ir = 1 / M[k];
+        const ur = (c * Xr[k] + sn * Xi[k]) * ir, ui = (sn * Xr[k] - c * Xi[k]) * ir;
+        const lr = cre[0][k] * ur - cim[0][k] * ui, li = cre[0][k] * ui + cim[0][k] * ur;
+        const rr = cre[nc - 1][k] * ur - cim[nc - 1][k] * ui, ri = cre[nc - 1][k] * ui + cim[nc - 1][k] * ur;
+        // Z = YL + i·YR (so the inverse gives L in the real part, R in the imaginary part)
+        re[k] = lr - ri; im[k] = li + rr;
+        if (k > 0 && k < N / 2) { re[N - k] = lr + ri; im[N - k] = -li + rr; } // conj(YL) + i·conj(YR)
+      }
+      for (let k = 0; k < N; k++) im[k] = -im[k]; fft(re, im); // inverse via conjugate
+      const o = n * H - N / 2;
+      for (let j = 0; j < N; j++) {
+        const p = o + j; if (p < 0 || p >= out[0].length) continue;
+        const r = rot(j), g = w[j] / wss / N;
+        out[0][p] += re[r] * g; if (nc > 1) out[1][p] += -im[r] * g;
+      }
+    }
+    return out.map(y => Float32Array.from(y.subarray(0, outLen)));
+  }
+  return { stretch };
+})();
 // ===== background worker: holds the audio, runs every heavy job =====
 const FILES = new Map();
 let ssOK = null; // null = untested, true = Signalsmith works, false = use the WSOLA fallback
-async function stretchFn(chs, sr, s) {
+async function stretchFn(chs, sr, s, engine = 'ss') {
+  if (engine === 'pghi') return PGHI.stretch(chs, sr, s);
   if (ssOK !== false) {
     try { const r = await ssStretch(chs, sr, s); ssOK = true; return r; }
     catch (e) { ssOK = false; }
@@ -722,8 +850,8 @@ async function render(f, p) {
   const ons = p.mode === 'vari' || (p.mode === 'stretch' && !p.sharp) ? null : onsetsFor(f, p);
   let out;
   if (p.mode === 'vari') out = DSP.varispeed(chs, s);
-  else if (p.mode === 'stretch') { out = await stretchFn(chs, sr, s); if (p.sharp) out = DSP.sharpenHits(out, chs, ons, s, sr); }
-  else if (p.mode === 'slice') out = await DSP.sliceStretch(chs, ons, s, sr, p.fill ? (c, r) => stretchFn(c, sr, r) : null);
+  else if (p.mode === 'stretch') { out = await stretchFn(chs, sr, s, p.engine); if (p.sharp) out = DSP.sharpenHits(out, chs, ons, s, sr); }
+  else if (p.mode === 'slice') out = await DSP.sliceStretch(chs, ons, s, sr, p.fill ? (c, r) => stretchFn(c, sr, r, p.engine) : null);
   else out = DSP.modalStretch(chs, ons, s, sr, { modes: p.modes, ring: p.ring, noise: p.noise });
   return { out: out.map(c => c.byteOffset || c.byteLength !== c.buffer.byteLength ? c.slice() : c), engine: ssOK === false ? 'fallback' : 'signalsmith' };
 }
@@ -767,7 +895,7 @@ worker.onmessage = ({data}) => { const p = pending.get(data.id); if (!p) return;
 const call = (op, msg = {}, transfer = []) => new Promise((resolve, reject) => { const id = nextId++; pending.set(id, {resolve, reject}); worker.postMessage({id, op, ...msg}, transfer); });
 
 // ---------- settings (remembered on this device) ----------
-const OPT_IDS = ['sliceBy','sens','sharp','gap','modes','ring','noise','lo','hi','snap','magnet'];
+const OPT_IDS = ['sliceBy','sens','sharp','engine','gap','modes','ring','noise','lo','hi','snap','magnet'];
 const optVal = id => { const el = $(id); return el.type === 'checkbox' ? el.checked : el.value; };
 function saveOpts() { try { localStorage.setItem('bs2', JSON.stringify({tgt: $('tgt').value, mode, ...Object.fromEntries(OPT_IDS.map(id => [id, optVal(id)]))})); } catch (e) {} }
 try { const o = JSON.parse(localStorage.getItem('bs2') || '{}');
@@ -786,12 +914,15 @@ const onsP = f => f.userOns ? {region: f.region, userOns: relOns(f)} : {region: 
 // render settings: only what the file's own mode uses, so unrelated tweaks don't throw away finished renders
 function P(f) {
   const m = modeOf(f), p = {mode: m, bpm: f.bpm, tgt: tgt(), region: f.region};
-  if (m === 'stretch') p.sharp = $('sharp').checked;
+  if (m === 'stretch') { p.sharp = $('sharp').checked; p.engine = engineFor(f); }
   if (usesHits(m)) Object.assign(p, onsP(f));
-  if (m === 'slice') p.fill = $('gap').value === 'fill';
+  if (m === 'slice') { p.fill = $('gap').value === 'fill'; if (p.fill) p.engine = engineFor(f); }
   if (m === 'modal') Object.assign(p, {modes: +$('modes').value, ring: Math.pow(2, +$('ring').value), noise: +$('noise').value});
   return p;
 }
+// Auto: the phase-gradient engine keeps tones pure at big stretches; Signalsmith keeps drums crisper at normal ones
+const engineFor = f => { const e = $('engine').value; return e === 'auto' ? (f.bpm / tgt() > 2.5 ? 'pghi' : 'ss') : e; };
+const ENGINE_NAME = {ss: 'Signalsmith', pghi: 'phase-gradient'};
 const keyOf = f => JSON.stringify(P(f));
 const hasOut = f => f.out && f.key === keyOf(f);
 
@@ -902,7 +1033,7 @@ const outName = f => f.name.replace(/\.[^.]+$/, '').replace(/[\s_-]*\d{2,3}(\.\d
 function render() {
   $('files').innerHTML = files.map((f, i) => {
     const st = 12 * Math.log2(tgt() / f.bpm), m = modeOf(f), long = outSec(f) > MAX_SEC;
-    const pitch = m === 'vari' ? ` · pitch <b>${st >= 0 ? '+' : ''}${st.toFixed(2)} st</b>` : ' · pitch unchanged';
+    const pitch = m === 'vari' ? ` · pitch <b>${st >= 0 ? '+' : ''}${st.toFixed(2)} st</b>` : ' · pitch unchanged' + (m === 'stretch' ? ` · ${ENGINE_NAME[engineFor(f)]} engine` : '');
     const alts = f.det && f.src !== 'bars' ? f.det.alts.filter(a => Math.abs(a / f.bpm - 1) > 0.01) : [];
     const trimmed = f.region[0] > 0 || f.region[1] < f.len;
     return `<article class="f${i === sel ? ' sel' : ''}" data-i="${i}">
