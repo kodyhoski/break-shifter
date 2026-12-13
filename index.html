@@ -137,7 +137,7 @@ summary{min-height:44px;display:flex;align-items:center;cursor:pointer;font-weig
       <h3>Slicing (Slice, Modal and sharp hits)</h3>
       <div><label class="lbl" for="sliceBy">Slice at</label>
         <select id="sliceBy"><option value="t">Every hit</option><option value="tg">Hits on the 16th grid only</option><option value="16">16th-note grid</option><option value="8">8th-note grid</option></select></div>
-      <div><label class="lbl" for="sens">Hit sensitivity <span id="sensV"></span></label>
+      <div><label class="lbl" for="sens">Hit sensitivity <span id="sensV"></span> (raise to catch quiet ghost notes)</label>
         <input id="sens" type="range" min="0.1" max="0.95" step="0.05" value="0.7"></div>
       <label class="chk"><input id="magnet" type="checkbox" checked> Edited hits and trim lines snap to the nearest attack</label>
       <h3>Stretch</h3>
@@ -208,28 +208,47 @@ const DSP = (() => {
   // ---------- multi-band novelty (shared by tempo + onset detection) ----------
   // Separate bands so a quiet hat counts as much as a loud kick.
   const BANDS = [[30, 160], [160, 800], [800, 4000], [4000, 16000]];
-  function novelty(x, sr) {
+  // phase: 'none' | 'cd' (complex-domain deviation, Bello/Duxbury) | 'wpd' (weighted phase deviation, Dixon 2006).
+  // A steady tone's phase advances predictably; a new hit breaks that, even when it barely changes the level.
+  function novelty(x, sr, { phase = 'wpd', pw = 0.5 } = {}) {
     const N = sr > 60000 ? 2048 : 1024, hop = N / 4, win = hann(N);
     const frames = Math.max(2, Math.ceil(x.length / hop));
     const bins = BANDS.map(([a, b]) => [Math.max(1, Math.round(a * N / sr)), Math.min(N / 2 - 1, Math.round(b * N / sr))]);
-    const bands = BANDS.map(() => new Float32Array(frames));
+    const bands = BANDS.map(() => new Float32Array(frames)), pbands = BANDS.map(() => new Float32Array(frames));
     const re = new Float64Array(N), im = new Float64Array(N);
     let prev = new Float64Array(N / 2), cur = new Float64Array(N / 2);
+    let pm = new Float64Array(N / 2), p1 = new Float64Array(N / 2), p2 = new Float64Array(N / 2); // previous magnitude and phases
+    const wrap = a => a - 2 * Math.PI * Math.round(a / (2 * Math.PI));
     for (let f = 0; f < frames; f++) {
       const o = f * hop - N / 2; // centred frames: frame f is about sample f*hop
       for (let i = 0; i < N; i++) { const j = o + i; re[i] = j >= 0 && j < x.length ? x[j] * win[i] : 0; im[i] = 0; }
       fft(re, im);
       for (let k = 1; k < N / 2; k++) cur[k] = Math.log1p(4000 * Math.hypot(re[k], im[k]) / N);
       bins.forEach(([a, b], bi) => {
-        let s = 0; for (let k = a; k <= b; k++) { const d = cur[k] - prev[k]; if (d > 0) s += d; }
+        let s = 0, ps = 0;
+        for (let k = a; k <= b; k++) {
+          const d = cur[k] - prev[k]; if (d > 0) s += d;
+          if (phase !== 'none' && f >= 2) {
+            const m = Math.hypot(re[k], im[k]), ph = Math.atan2(im[k], re[k]);
+            if (phase === 'cd') { // distance from the predicted value, only where energy doesn't fall
+              if (m >= pm[k]) { const pp = 2 * p1[k] - p2[k]; ps += Math.log1p(4000 * Math.hypot(re[k] - pm[k] * Math.cos(pp), im[k] - pm[k] * Math.sin(pp)) / N); }
+            } else ps += Math.log1p(4000 * m / N) * Math.abs(wrap(ph - 2 * p1[k] + p2[k])) / Math.PI;
+          }
+        }
         bands[bi][f] = f ? s / (b - a + 1) : 0;
+        pbands[bi][f] = ps / (b - a + 1);
       });
+      if (phase !== 'none') for (let k = 1; k < N / 2; k++) { p2[k] = p1[k]; p1[k] = Math.atan2(im[k], re[k]); pm[k] = Math.hypot(re[k], im[k]); }
       [prev, cur] = [cur, prev];
     }
-    // normalise each band by a robust maximum
-    for (const b of bands) {
-      const sorted = Float64Array.from(b).sort(), ref = sorted[Math.floor(sorted.length * 0.995)] || 1e-9;
-      for (let i = 0; i < b.length; i++) b[i] = Math.min(1.5, b[i] / (ref || 1e-9));
+    const norm = b => { const sorted = Float64Array.from(b).sort(), ref = sorted[Math.floor(sorted.length * 0.995)] || 1e-9;
+      for (let i = 0; i < b.length; i++) b[i] = Math.min(1.5, b[i] / (ref || 1e-9)); };
+    for (const b of bands) norm(b);
+    if (phase !== 'none') for (let bi = 0; bi < bands.length; bi++) {
+      // the phase cue is a level, not a change: keep only its rise above the recent past, then normalise
+      const pb = pbands[bi], d = new Float32Array(frames);
+      for (let f = 1; f < frames; f++) d[f] = Math.max(0, pb[f] - pb[f - 1]);
+      norm(d); for (let f = 0; f < frames; f++) bands[bi][f] = (bands[bi][f] + pw * d[f]) / (1 + pw);
     }
     const env = new Float32Array(frames);
     for (const b of bands) for (let i = 0; i < frames; i++) env[i] += b[i] / bands.length;
@@ -370,8 +389,8 @@ const DSP = (() => {
   }
 
   // ---------- onsets ----------
-  function detectOnsets(x, sr, sens = 0.7, { bpm = 0, onGrid = false, nov = null } = {}) {
-    const { env, hop, fps } = nov || novelty(x, sr), n = env.length;
+  function detectOnsets(x, sr, sens = 0.7, { bpm = 0, onGrid = false, nov = null, phase = 'wpd', pw = 0.5 } = {}) {
+    const { env, hop, fps } = nov || novelty(x, sr, { phase, pw }), n = env.length;
     const W = Math.round(0.1 * fps), L = Math.max(1, Math.round(0.03 * fps));
     let mean = 0; for (const v of env) mean += v / n;
     const k = 1.15 + (1 - sens) * 2, delta = mean * (0.15 + (1 - sens) * 1.2);
@@ -423,9 +442,42 @@ const DSP = (() => {
     }
     return k;
   })();
+  // ---------- optional WASM kernels (bs.wasm); every function falls back to plain JS without them ----------
+  let WX = null, KERP = 0;
+  const F32 = (p, n) => new Float32Array(WX.memory.buffer, p, n), F64 = (p, n) => new Float64Array(WX.memory.buffer, p, n), U8 = (p, n) => new Uint8Array(WX.memory.buffer, p, n);
+  function useWasm(x) {
+    try {
+      x.kreset(); const kp = x.kalloc(KER.length * 4); new Float32Array(x.memory.buffer, kp, KER.length).set(KER);
+      if (!x.polyinit(kp, Z, RES)) return false;
+      x.kkeep(); WX = x; KERP = kp; return true;
+    } catch (e) { WX = null; return false; }
+  }
+  // median-filter classes for a magnitude table: mode 0 = harmonic/percussive/residual, 1 = noisiness byte
+  function medTable(mag, F, B, Lt, Lf, beta, mode) {
+    if (!WX) return null;
+    WX.kreset(); const mp = WX.kalloc(mag.length * 4), op = WX.kalloc(mag.length);
+    if (!mp || !op) return null;
+    F32(mp, mag.length).set(mag); WX.medcls(mp, F, B, Lt, Lf, beta, mode, op);
+    const r = U8(op, mag.length).slice(); WX.kreset(); return r;
+  }
   function varispeed(chs, s) {
     const inLen = chs[0].length, outLen = Math.max(1, Math.round(inLen * s)), step = inLen / outLen;
     const fc = Math.min(1, outLen / inLen), half = Z / fc;
+    if (WX) { // blocks of output; each block's input span is copied into WASM memory
+      const OB = 16384, span = Math.ceil(OB * step + 2 * half + 4);
+      WX.kreset(); const ip = WX.kalloc(span * 4), op = WX.kalloc(OB * 4);
+      if (ip && op) return chs.map(x => {
+        const y = new Float32Array(outLen);
+        for (let i0 = 0; i0 < outLen; i0 += OB) {
+          const n = Math.min(OB, outLen - i0), a = Math.floor(i0 * step - half) - 1, cnt = Math.min(span, Math.ceil((i0 + n) * step + half) + 2 - a);
+          const buf = F32(ip, cnt); buf.fill(0);
+          const s0 = Math.max(0, a), s1 = Math.min(inLen, a + cnt); if (s1 > s0) buf.set(x.subarray(s0, s1), s0 - a);
+          WX.vari(ip, a, cnt, op, i0, n, step, fc, KERP, Z, RES);
+          y.set(F32(op, n), i0);
+        }
+        return y;
+      });
+    }
     return chs.map(x => {
       const y = new Float32Array(outLen);
       for (let i = 0; i < outLen; i++) {
@@ -467,6 +519,107 @@ const DSP = (() => {
     return out.map(y => { const r = new Float32Array(outLen); for (let i = 0; i < outLen; i++) r[i] = ws[i] > 1e-3 ? y[i] / ws[i] : y[i]; return r; });
   }
 
+  // ---------- keyframe stretch (after the DAFx 2026 "keyframe time stretching via extrema sampling") ----------
+  // Peaks and troughs ("keyframes") are found once. A playback head reads the audio at normal speed; a reference
+  // head moves at the stretched rate. When they drift more than K keyframes apart, a crossfade splice jumps the
+  // playback head back to the reference. Splice length = the time K keyframes span, so it shortens in busy
+  // passages and lengthens in sparse ones. Very cheap, sample by sample: meant for instant previews.
+  function keyframes(x, eps = 0.001) {
+    const t = [], v = [], up = []; let prevD = 0, last = 0;
+    for (let n = 1; n < x.length - 1; n++) {
+      const d = 0.5 * (x[n + 1] - x[n - 1]); // B-spline derivative at a knot = central difference
+      if (prevD !== 0 && Math.sign(d) !== Math.sign(prevD)) {
+        const a = Math.abs(prevD) / (Math.abs(prevD) + Math.abs(d) || 1), tm = n - 1 + a, val = x[n - 1] + (x[n] - x[n - 1]) * a;
+        if (Math.abs(val - last) > eps) { t.push(tm); v.push(val); up.push(prevD > 0); last = val; }
+      }
+      if (d !== 0) prevD = d;
+    }
+    return { t: Float64Array.from(t), v: Float32Array.from(v), up: Uint8Array.from(up, b => +b) };
+  }
+  // maxDrift: also splice when the heads drift this far apart in time (sparse or silent passages have few keyframes)
+  // hits: hit positions (input samples). With them, hits act as sync anchors: never replayed, never early, never late.
+  function keyframeStretch(chs, sr, s, opt = {}) {
+    // with hits: cut at each hit and stretch every piece to its exact length, so each hit starts on time by construction
+    const hits = opt.hits;
+    if (!hits || !hits.length) return kfCore(chs, sr, s, opt);
+    const n = chs[0].length, outN = Math.round(n * s);
+    const H = [0, ...[...hits].map(Math.round).filter(h => h > 0 && h < n).sort((a, b) => a - b), n];
+    const out = chs.map(() => new Float32Array(outN)), fo = Math.round(0.003 * sr);
+    for (let k = 0; k + 1 < H.length; k++) {
+      const a = H[k], b = H[k + 1]; if (b - a < 2) continue;
+      const oa = Math.round(a * s), ob = k + 2 === H.length ? outN : Math.round(b * s), len = ob - oa;
+      if (len < 1) continue;
+      const seg = kfCore(chs.map(c => c.subarray(a, b)), sr, len / (b - a), { ...opt, hits: null });
+      for (let c = 0; c < chs.length; c++) {
+        const y = seg[c], m = Math.min(len, y.length), f = Math.min(fo, m >> 1);
+        for (let i = 0; i < m; i++) {
+          let g = 1; if (k + 2 < H.length && i >= m - f) g = (m - i) / f; // short fade at each piece's end
+          out[c][oa + i] = y[i] * g;
+        }
+      }
+    }
+    return out;
+  }
+  function kfCore(chs, sr, s, { K = 256, maxSplice = 0.2, minSplice = 0.002, maxDrift = 0.03, curve = 'samples', align = true, hits = null } = {}) {
+    const inLen = chs[0].length, outLen = Math.max(1, Math.round(inLen * s)), kf = keyframes(mono(chs)), T = kf.t, M = T.length;
+    const out = chs.map(() => new Float32Array(outLen));
+    if (M < 4) return varispeed(chs, s);
+    const find = p => { let lo = 0, hi = M - 1; if (p <= T[0]) return 0; if (p >= T[hi]) return hi; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (T[m] <= p) lo = m; else hi = m; } return lo; };
+    // read one channel at a fractional position: original samples (cubic) or the paper's keyframe curve
+    const kfc = curve === 'keyframes' ? chs.map(x => keyframes(x)) : null;
+    const read = (c, p) => {
+      if (kfc) { const K2 = kfc[c], tt = K2.t; let lo = 0, hi = tt.length - 1; if (p <= tt[0]) return K2.v[0]; if (p >= tt[hi]) return K2.v[hi];
+        while (hi - lo > 1) { const m = (lo + hi) >> 1; if (tt[m] <= p) lo = m; else hi = m; } const u = (p - tt[lo]) / (tt[hi] - tt[lo]); return K2.v[lo] * (2 * u ** 3 - 3 * u * u + 1) + K2.v[hi] * (-2 * u ** 3 + 3 * u * u); }
+      const x = chs[c], i = Math.floor(p), u = p - i; if (i < 1 || i + 2 >= inLen) return x[Math.min(inLen - 1, Math.max(0, Math.round(p)))] || 0;
+      const xm = x[i - 1], x0 = x[i], x1 = x[i + 1], x2 = x[i + 2];
+      return x0 + 0.5 * u * (x1 - xm + u * (2 * xm - 5 * x0 + 4 * x1 - x2 + u * (3 * (x0 - x1) + x2 - xm)));
+    };
+    let play = 0, tmp = 0, fade = -1, L = 1;
+    const Lmin = minSplice * sr, Lmax = maxSplice * sr, H = hits ? [...hits].filter(h => h > 0).sort((p, q) => p - q) : [];
+    const guard = Math.round(0.02 * sr), quick = Math.round(0.003 * sr);
+    let hn = 0; // index of the next hit the playback head hasn't reached yet
+    const lastHit = () => hn > 0 ? H[hn - 1] : -Infinity;
+    for (let i = 0; i < outLen; i++) {
+      const ref = i / s;
+      const next = hn < H.length ? H[hn] : Infinity;
+      let force = 0;
+      if (H.length) {
+        if ((next - ref) * s <= quick && !(fade >= 0 && tmp >= next - quick - 1)) { // the clock is `quick` output samples from a hit the
+          if (fade >= 0) { play = tmp; fade = -1; }                           // playback hasn't played: cut any fade short
+          force = 2;                                                          // and jump so the hit lands on time
+        } else if (fade >= 0 && play + 1 >= next) { play = tmp; fade = -1; }  // a fading-out head may not reach the hit early
+        else if (fade < 0 && play + 1 >= next) force = 1;                     // early: don't cross the hit before the clock does
+      }
+      if (fade < 0 && (force || Math.abs(find(play) - find(ref)) > K || Math.abs(play - ref) > maxDrift * sr)) {
+        const m = find(ref); L = Math.min(Lmax, Math.max(Lmin, T[Math.min(M - 1, m + K)] - T[m]));
+        tmp = ref;
+        if (force === 2) { tmp = next - quick; L = quick; } // fade done exactly as the attack starts
+        if (align) { // land the jump on a matching peak (or trough) so the two waveforms meet in phase
+          const pn = Math.min(M - 1, find(play) + 1), lead = T[pn] - play, want = kf.up[pn];
+          let best = -1, bd = Infinity; for (let j = Math.max(0, m - K); j <= Math.min(M - 1, m + K); j++) if (kf.up[j] === want && Math.abs(T[j] - ref) < bd) { bd = Math.abs(T[j] - ref); best = j; }
+          if (best >= 0 && force !== 2 && Math.abs(T[best] - lead - ref) < 0.008 * sr) tmp = Math.max(0, T[best] - lead); // nudge only a few ms
+        }
+        if (H.length && force !== 2) {
+          // never land before the last hit's attack (it would replay), and finish the crossfade before the next hit
+          tmp = Math.max(tmp, Math.min(lastHit() + guard, next - 2 * quick));
+          if (tmp > next - 2 * quick) tmp = Math.max(lastHit() + 1, next - 2 * quick);
+          L = Math.max(1, Math.min(L, next - quick - tmp)); // the jump must be done before the next hit
+        }
+        fade = 0;
+      }
+      for (let c = 0; c < chs.length; c++) {
+        let y = read(c, play);
+        if (fade >= 0) y = y * (1 - fade) + read(c, tmp) * fade;
+        out[c][i] = y;
+      }
+      play += 1;
+      if (fade >= 0) { tmp += 1; fade += 1 / L; if (fade >= 1) { play = tmp; fade = -1; } }
+      // a hit counts as played only by the head that carries on (during a jump, the incoming one)
+      const cont = fade >= 0 ? tmp : play; hn = 0; while (hn < H.length && H[hn] <= cont) hn++;
+    }
+    return out;
+  }
+
   // ---------- sharp hits: lay the original attacks back over a stretched render ----------
   function sharpenHits(out, chs, onsets, s, sr) {
     const inLen = chs[0].length, outLen = out[0].length;
@@ -494,6 +647,58 @@ const DSP = (() => {
   // H > beta·P, percussive when P > beta·H, residual otherwise. One mask from the mid signal for all channels
   // (keeps the stereo image); masks are complementary, so the three layers sum back to the input.
   function hprSplit(chs, sr, beta = 2) {
+    if (WX) { const r = hprSplitW(chs, sr, beta); if (r) return r; }
+    return hprSplitJS(chs, sr, beta);
+  }
+  // same split with WASM FFTs and medians; both channels share one FFT, and the six layer outputs share three
+  function hprSplitW(chs, sr, beta) {
+    let N = 512; while (N < 0.046 * sr) N <<= 1;
+    const hop = N / 4, B = N / 2 + 1, len = chs[0].length, w = hann(N), nc = chs.length, L0 = chs[0], R0 = chs[nc - 1];
+    const F = Math.ceil(len / hop) + 5, Lt = Math.max(3, Math.round(0.2 * sr / hop) | 1), Lf = Math.max(3, Math.round(500 * N / sr) | 1);
+    WX.kreset(); const rp = WX.kalloc(N * 8), ip = WX.kalloc(N * 8); if (!rp || !ip) return null;
+    let re = F64(rp, N), im = F64(ip, N);
+    const view = () => { if (re.buffer !== WX.memory.buffer) { re = F64(rp, N); im = F64(ip, N); } };
+    const fwd = f => { view(); const st = (f - 2) * hop - N / 2;
+      for (let j = 0; j < N; j++) { const p = st + j, in_ = p >= 0 && p < len; re[j] = in_ ? L0[p] * w[j] : 0; im[j] = in_ ? R0[p] * w[j] : 0; }
+      WX.fftn(N, rp, ip); };
+    const mag = new Float32Array(F * B), mono2 = nc > 1 ? 0.5 : 1;
+    for (let f = 0; f < F; f++) { fwd(f);
+      for (let k = 0; k < B; k++) { const k2 = (N - k) & (N - 1);
+        // mono spectrum = average of the two channel spectra (unpacked from the shared FFT)
+        const xr = nc > 1 ? 0.5 * (re[k] + re[k2] + im[k] + im[k2]) * 0.5 : 0.5 * (re[k] + re[k2]), xi = nc > 1 ? 0.5 * (im[k] - im[k2] - re[k] + re[k2]) * 0.5 : 0.5 * (im[k] - im[k2]);
+        mag[f * B + k] = Math.hypot(xr, xi); } }
+    const cls = medTable(mag, F, B, Lt, Lf, beta, 0); if (!cls) return null;
+    const rp2 = WX.kalloc(N * 8), ip2 = WX.kalloc(N * 8); if (!rp2 || !ip2) return null; // kalloc after medTable's reset keeps rp/ip valid
+    const layers = [0, 1, 2].map(() => chs.map(() => new Float32Array(len))), wss = 1.5;
+    const XLr = new Float64Array(B), XLi = new Float64Array(B), XRr = new Float64Array(B), XRi = new Float64Array(B);
+    // inverse of (A + iB) for two real outputs: build conj(Z), forward FFT, real part = a*N, -imag part = b*N
+    const inv = (Ar, Ai, mA, Br, Bi, mB, f, outA, outB) => {
+      view(); const zr = F64(rp2, N), zi = F64(ip2, N); zr.fill(0); zi.fill(0);
+      for (let k = 0; k < B; k++) {
+        const ar = mA[k] ? Ar[k] : 0, ai = mA[k] ? Ai[k] : 0, br = mB[k] ? Br[k] : 0, bi = mB[k] ? Bi[k] : 0;
+        // Z[k] = A[k] + i B[k];  Z[N-k] = conj(A[k]) + i conj(B[k])
+        zr[k] = ar - bi; zi[k] = -(ai + br); // conj(Z[k])
+        if (k > 0 && k < N / 2) { zr[N - k] = ar + bi; zi[N - k] = ai - br; } // conj(Z[N-k])
+      }
+      WX.fftn(N, rp2, ip2);
+      const zr2 = F64(rp2, N), zi2 = F64(ip2, N), st = (f - 2) * hop - N / 2;
+      for (let j = 0; j < N; j++) { const p = st + j; if (p >= 0 && p < len) { const g = w[j] / N / wss; outA[p] += zr2[j] * g; if (outB) outB[p] -= zi2[j] * g; } }
+    };
+    const m = [0, 1, 2].map(L => new Uint8Array(B));
+    for (let f = 0; f < F; f++) {
+      fwd(f);
+      for (let k = 0; k < B; k++) { const k2 = (N - k) & (N - 1);
+        XLr[k] = 0.5 * (re[k] + re[k2]); XLi[k] = 0.5 * (im[k] - im[k2]); XRr[k] = 0.5 * (im[k] + im[k2]); XRi[k] = -0.5 * (re[k] - re[k2]);
+        const c = cls[f * B + k]; m[0][k] = c === 0; m[1][k] = c === 1; m[2][k] = c === 2; }
+      const H = layers[0], P = layers[1], Rz = layers[2];
+      inv(XLr, XLi, m[0], XLr, XLi, m[1], f, H[0], P[0]);
+      if (nc > 1) { inv(XRr, XRi, m[0], XRr, XRi, m[1], f, H[1], P[1]); inv(XLr, XLi, m[2], XRr, XRi, m[2], f, Rz[0], Rz[1]); }
+      else inv(XLr, XLi, m[2], XLr, XLi, m[2], f, Rz[0], null);
+    }
+    WX.kreset();
+    return { harm: layers[0], perc: layers[1], resid: layers[2] };
+  }
+  function hprSplitJS(chs, sr, beta = 2) {
     let N = 512; while (N < 0.046 * sr) N <<= 1;
     const hop = N / 4, B = N / 2 + 1, len = chs[0].length, w = hann(N), m = mono(chs);
     const F = Math.ceil(len / hop) + 5, mag = new Float32Array(F * B), re = new Float64Array(N), im = new Float64Array(N); // enough frames to cover the ends fully
@@ -502,14 +707,14 @@ const DSP = (() => {
     for (let f = 0; f < F; f++) { frame(m, f); for (let k = 0; k < B; k++) mag[f * B + k] = Math.hypot(re[k], im[k]); }
     const Lt = Math.max(3, Math.round(0.2 * sr / hop) | 1), Lf = Math.max(3, Math.round(500 * N / sr) | 1), buf = new Float32Array(Math.max(Lt, Lf));
     const med = n => { const a = buf.subarray(0, n); a.sort(); return a[n >> 1]; };
-    const cls = new Uint8Array(F * B); // 0 harmonic, 1 percussive, 2 residual
-    for (let f = 0; f < F; f++) for (let k = 0; k < B; k++) {
+    let cls = medTable(mag, F, B, Lt, Lf, beta, 0); // 0 harmonic, 1 percussive, 2 residual
+    if (!cls) { cls = new Uint8Array(F * B); for (let f = 0; f < F; f++) for (let k = 0; k < B; k++) {
       let n = 0; for (let j = f - (Lt >> 1); j <= f + (Lt >> 1); j++) if (j >= 0 && j < F) buf[n++] = mag[j * B + k];
       const H = med(n); n = 0;
       for (let j = k - (Lf >> 1); j <= k + (Lf >> 1); j++) if (j >= 0 && j < B) buf[n++] = mag[f * B + j];
       const P = med(n);
       cls[f * B + k] = H > beta * P ? 0 : P > beta * H ? 1 : 2;
-    }
+    } }
     const layers = [0, 1, 2].map(() => chs.map(() => new Float32Array(len)));
     const wss = 1.5; // Hann² summed at 4x overlap
     for (let c = 0; c < chs.length; c++) for (let f = 0; f < F; f++) {
@@ -627,7 +832,17 @@ const DSP = (() => {
         const zr = new Float64Array(K).fill(1), zi = new Float64Array(K);
         const cr = md.map((q, k) => decIn[k] * Math.cos(w[k])), ci = md.map((q, k) => decIn[k] * Math.sin(w[k]));
         // right-hand sides: one pass over the audio per channel
-        for (let t = 0; t < Wfit; t++) {
+        let viaW = false;
+        if (WX && K <= 256 && nc <= 4) {
+          WX.kreset(); const xp = WX.kalloc(4 * nc * Wfit), rp = WX.kalloc(8 * K), ip = WX.kalloc(8 * K), op = WX.kalloc(8 * nc * n2);
+          if (xp && rp && ip && op) {
+            for (let c = 0; c < nc; c++) F32(xp + 4 * c * Wfit, Wfit).set(chs[c].subarray(a + H, a + H + Wfit));
+            F64(rp, K).set(cr); F64(ip, K).set(ci); WX.modalrhs(xp, nc, Wfit, rp, ip, K, op);
+            const r = F64(op, nc * n2); for (let c = 0; c < nc; c++) rs[c].set(r.subarray(c * n2, c * n2 + n2));
+            viaW = true; WX.kreset();
+          }
+        }
+        if (!viaW) for (let t = 0; t < Wfit; t++) {
           for (let k = 0; k < K; k++) { basis[2 * k] = zr[k]; basis[2 * k + 1] = zi[k]; const nr = zr[k] * cr[k] - zi[k] * ci[k]; zi[k] = zr[k] * ci[k] + zi[k] * cr[k]; zr[k] = nr; }
           for (let c = 0; c < nc; c++) { const v = chs[c][a + H + t], r = rs[c]; for (let p = 0; p < n2; p++) r[p] += basis[p] * v; }
         }
@@ -652,8 +867,15 @@ const DSP = (() => {
       for (let c = 0; c < nc; c++) {
         const x = chs[c], y = out[c], coef = coefs[c];
         const model = (t0, len, dec) => { // synthesise len samples of the resonance bank
-          const res = new Float32Array(len), zr = new Float64Array(K).fill(1), zi = new Float64Array(K);
           const cr = md.map((q, k) => dec[k] * Math.cos(w[k])), ci = md.map((q, k) => dec[k] * Math.sin(w[k]));
+          if (WX && K && K <= 256) {
+            WX.kreset(); const cp = WX.kalloc(16 * K), rp = WX.kalloc(8 * K), ip = WX.kalloc(8 * K), op = WX.kalloc(4 * len);
+            if (cp && rp && ip && op) {
+              F64(cp, 2 * K).set(coef); F64(rp, K).set(cr); F64(ip, K).set(ci);
+              WX.modalsyn(cp, rp, ip, K, len, op); const r = F32(op, len).slice(); WX.kreset(); return r;
+            }
+          }
+          const res = new Float32Array(len), zr = new Float64Array(K).fill(1), zi = new Float64Array(K);
           for (let t = 0; t < len; t++) {
             let v = 0;
             for (let k = 0; k < K; k++) { v += coef[2 * k] * zr[k] + coef[2 * k + 1] * zi[k]; const nr = zr[k] * cr[k] - zi[k] * ci[k]; zi[k] = zr[k] * ci[k] + zi[k] * cr[k]; zr[k] = nr; }
@@ -737,7 +959,7 @@ const DSP = (() => {
     return all.length ? all[all.length - 1] : null;
   }
 
-  return { mono, novelty, hprSplit, beatTrack, detectTempo, detectOnsets, gridOnsets, varispeed, wsola, sharpenHits, sliceStretch, modalStretch, encodeWAV, makeZip, bpmFromName, crc32 };
+  return { useWasm, medTable,  mono, novelty, hprSplit, beatTrack, keyframes, keyframeStretch, detectTempo, detectOnsets, gridOnsets, varispeed, wsola, sharpenHits, sliceStretch, modalStretch, encodeWAV, makeZip, bpmFromName, crc32 };
 })();
 
 </script>
@@ -867,16 +1089,47 @@ const PGHI = (() => {
     }
     const Lt = Math.max(3, Math.round(0.2 * sr / hop) | 1), Lf = Math.max(3, Math.round(500 * N / sr) | 1);
     const buf = new Float32Array(Math.max(Lt, Lf));
-    const med = n => { const a = buf.subarray(0, n); a.sort(); return a[n >> 1]; };
-    const Rn = new Uint8Array(F * B); // 0..255
-    for (let f = 0; f < F; f++) for (let k = 0; k < B; k++) {
+    const med = n => { // quickselect for the middle element (only small windows, so no fancy pivoting needed)
+      const kth = n >> 1; let lo = 0, hi = n - 1;
+      while (hi > lo) {
+        const pv = buf[(lo + hi) >> 1]; let i = lo, j = hi;
+        while (i <= j) { while (buf[i] < pv) i++; while (buf[j] > pv) j--; if (i <= j) { const t = buf[i]; buf[i] = buf[j]; buf[j] = t; i++; j--; } }
+        if (kth <= j) hi = j; else if (kth >= i) lo = i; else break;
+      }
+      return buf[kth];
+    };
+    let Rn = typeof DSP !== 'undefined' && DSP.medTable ? DSP.medTable(mag, F, B, Lt, Lf, 0, 1) : null; // WASM when available
+    if (!Rn) { Rn = new Uint8Array(F * B); for (let f = 0; f < F; f++) for (let k = 0; k < B; k++) {
       let n = 0; for (let j = f - (Lt >> 1); j <= f + (Lt >> 1); j++) if (j >= 0 && j < F) buf[n++] = mag[j * B + k];
       const xs = med(n);
       n = 0; for (let j = k - (Lf >> 1); j <= k + (Lf >> 1); j++) if (j >= 0 && j < B) buf[n++] = mag[f * B + j];
       const xt = med(n), rs = xs / (xs + xt + 1e-20);
       Rn[f * B + k] = Math.round(255 * (1 - Math.abs(2 * rs - 1)));
-    }
-    return (pos, k) => { const f = Math.min(F - 1, Math.max(0, Math.round(pos / hop))); return Rn[f * B + k] / 255; };
+    } }
+    const fr = pos => Math.min(F - 1, Math.max(0, Math.round(pos / hop)));
+    const get = (pos, k) => Rn[fr(pos) * B + k] / 255;
+    get.row = pos => { const f = fr(pos); return Rn.subarray(f * B, f * B + B); };
+    return get;
+  }
+  function plan(chs, sr, s, N, minLen, onsets, percFrom, mono) {
+    const ons = onsets ? [...new Set(onsets.filter(o => o >= 0).map(Math.round))].sort((a, b) => a - b) : []; // a hit at 0 counts too
+    const pc = ons.length ? percussiveness(percFrom || mono, sr, ons) : [];
+    const floorLen = pc.map(p => { if (p <= 0.15) return N; if (p >= 0.5) return minLen;
+      const t = (p - 0.15) / 0.35; let L = N; while (L > minLen && L > N * Math.pow(minLen / N, t)) L >>= 1; return L; });
+    const hitsOut = ons.map(o => o * s);
+    let hi = 0;
+    // window length for an output frame centred at c: the longest power of two that doesn't reach a hit,
+    // shrinking no further than that hit's own floor (drum-like hits go short, tonal onsets stay long)
+    const lenAt = c => {
+      if (!hitsOut.length) return N;
+      while (hi < hitsOut.length - 1 && hitsOut[hi + 1] <= c) hi++;
+      let L = N;
+      for (let j = Math.max(0, hi - 1); j <= Math.min(hitsOut.length - 1, hi + 1); j++) {
+        const d = Math.abs(c - hitsOut[j]); let Lj = N; while (Lj > floorLen[j] && Lj * s / 2 > d) Lj >>= 1; if (Lj < L) L = Lj;
+      }
+      return L;
+    };
+    return { lenAt, pc };
   }
   // onsets: hit positions in input samples (optional). minLen: shortest window near a hit.
   // noise: phase randomisation of noisy bins (1 = the paper's amount, 0 = off)
@@ -891,21 +1144,7 @@ const PGHI = (() => {
     // shrinking no further than that hit's own floor (drum-like hits go short, tonal onsets stay long)
     const mono = new Float64Array(inLen);
     for (const c of chs) for (let i = 0; i < inLen; i++) mono[i] += c[i] / nc;
-    const ons = onsets ? [...new Set(onsets.filter(o => o >= 0).map(Math.round))].sort((a, b) => a - b) : []; // a hit at 0 counts too
-    const pc = ons.length ? percussiveness(percFrom || mono, sr, ons) : [];
-    const floorLen = pc.map(p => { if (p <= 0.15) return N; if (p >= 0.5) return minLen;
-      const t = (p - 0.15) / 0.35; let L = N; while (L > minLen && L > N * Math.pow(minLen / N, t)) L >>= 1; return L; });
-    const hitsOut = ons.map(o => o * s);
-    let hi = 0;
-    const lenAt = c => {
-      if (!hitsOut.length) return N;
-      while (hi < hitsOut.length - 1 && hitsOut[hi + 1] <= c) hi++;
-      let L = N;
-      for (let j = Math.max(0, hi - 1); j <= Math.min(hitsOut.length - 1, hi + 1); j++) {
-        const d = Math.abs(c - hitsOut[j]); let Lj = N; while (Lj > floorLen[j] && Lj * s / 2 > d) Lj >>= 1; if (Lj < L) L = Lj;
-      }
-      return L;
-    };
+    const { lenAt, pc } = plan(chs, sr, s, N, minLen, onsets, percFrom, mono);
     if (typeof PGHI_DEBUG !== 'undefined') PGHI_DEBUG.perc = pc;
     const Rn = noise > 0 ? noisiness(mono, sr, N) : null;
     // how much noisy bins are regenerated rather than stretched: none at x1, fully from x2 up
@@ -1011,14 +1250,74 @@ const PGHI = (() => {
     const floor = nmax * 1e-3;
     return out.map(y => { const r = new Float32Array(outLen); for (let i = 0; i < outLen; i++) r[i] = y[i] / Math.max(norm[i], floor); return r; });
   }
-  return { stretch };
+  return { stretch, plan, noisinessTable: noisiness };
 })();
+// JS side of the WASM phase-gradient core: same planning as pghi.js, per-frame work in WASM
+const PGHIW = (() => {
+  let inst = null;
+  function init(x) { // the bs.wasm exports (or its bytes)
+    try {
+      if (!(x && x.frame)) { if (!WebAssembly.validate(x)) return false; x = new WebAssembly.Instance(new WebAssembly.Module(x), {}).exports; }
+      inst = x; return true;
+    } catch (e) { inst = null; return false; }
+  }
+  function stretch(chs, sr, s, { N = 0, onsets = null, minLen = 0, noise = 1, percFrom = null } = {}) {
+    const X = inst, mem = () => X.memory.buffer;
+    const nc = chs.length, inLen = chs[0].length, outLen = Math.max(1, Math.round(inLen * s));
+    if (!N) { N = 512; while (N < 0.046 * sr) N <<= 1; }
+    if (!minLen) { minLen = 128; while (minLen < 0.0058 * sr) minLen <<= 1; }
+    const B = N / 2 + 1;
+    const mono = new Float32Array(inLen);
+    for (const c of chs) for (let i = 0; i < inLen; i++) mono[i] += c[i] / nc;
+    const P = PGHI.plan(chs, sr, s, N, minLen, onsets, percFrom, mono);
+    const Rn = noise > 0 ? PGHI.noisinessTable(mono, sr, N) : null, aS = Math.max(0, Math.min(1, s - 1)) * noise;
+    if (!X.setup(N, nc, aS)) throw new Error('window too large');
+    X.kreset(); // views are made after any memory growth (the noisiness table above may grow it)
+    const iL = new Float32Array(mem(), X.ptrs(0), N), iR = new Float32Array(mem(), X.ptrs(1), N), iM = new Float32Array(mem(), X.ptrs(2), N);
+    const rr = new Uint8Array(mem(), X.ptrs(3), B), oL = new Float32Array(mem(), X.ptrs(4), N), oR = new Float32Array(mem(), X.ptrs(5), N);
+    const out = chs.map(() => new Float32Array(outLen));
+    const Lc = chs[0], Rc = chs[nc - 1];
+    const fill = (dst, x, a, L) => { // x[a .. a+L) with zeros outside the file
+      if (a >= 0 && a + L <= inLen) { dst.set(x.subarray(a, a + L)); return; }
+      for (let j = 0; j < L; j++) { const p = a + j; dst[j] = p >= 0 && p < inLen ? x[p] : 0; }
+    };
+    let done = 0;
+    const drain = upto => { upto = Math.min(upto, outLen); while (done < upto) { const n = X.flush(upto); if (!n) break; out[0].set(oL.subarray(0, n), done); if (nc > 1) out[1].set(oR.subarray(0, n), done); done += n; } };
+    let prevC = 0;
+    for (let c = 0; c < outLen + N / 2;) {
+      const L = P.lenAt(c), pos = Math.round(c / s), a = pos - L / 2;
+      fill(iL, Lc, a, L); if (nc > 1) fill(iR, Rc, a, L); fill(iM, mono, a, L);
+      const morph = Rn && aS > 0 && L === N;
+      if (morph) rr.set(Rn.row(pos));
+      X.frame(L, c - prevC, c, morph ? 1 : 0);
+      prevC = c; c += Math.max(1, L / 4);
+      drain(c - N / 2);
+    }
+    drain(outLen);
+    return out;
+  }
+  return { init, stretch, ready: () => !!inst };
+})();
+// bs.wasm: own C code (wasm/pghi.c, wasm/kern.c), compiled with clang for wasm32 + SIMD128
+const BSWASM_B64 = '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';
 // ===== background worker: holds the audio, runs every heavy job =====
 const FILES = new Map();
 let ssOK = null; // null = untested, true = Signalsmith works, false = use the WSOLA fallback
 let noiseAmt = 1;
+// WASM kernels (phase-gradient core, resampler, medians, modal synthesis); plain JS is used if they can't load
+let wasmOK = false;
+try {
+  if (typeof BSWASM_B64 !== 'undefined') {
+    const bin = atob(BSWASM_B64), bytes = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    if (WebAssembly.validate(bytes)) { const X = new WebAssembly.Instance(new WebAssembly.Module(bytes), {}).exports; wasmOK = DSP.useWasm(X) && PGHIW.init(X); }
+  }
+} catch (e) { wasmOK = false; }
 async function stretchFn(chs, sr, s, engine = 'ss', ons = null, percFrom = null) {
-  if (engine === 'pghi') return PGHI.stretch(chs, sr, s, { onsets: ons, noise: noiseAmt, percFrom }); // hit-adaptive windows + noise regeneration
+  if (engine === 'pghi') { // hit-adaptive windows + noise regeneration
+    const o = { onsets: ons, noise: noiseAmt, percFrom };
+    if (wasmOK) try { return PGHIW.stretch(chs, sr, s, o); } catch (e) {}
+    return PGHI.stretch(chs, sr, s, o);
+  }
   if (ssOK !== false) {
     try { const r = await ssStretch(chs, sr, s); ssOK = true; return r; }
     catch (e) { ssOK = false; }
@@ -1069,6 +1368,7 @@ onmessage = async ({ data: m }) => {
   try {
     if (m.op === 'load') { FILES.set(m.fid, { chs: m.chs, sr: m.sr }); return postMessage({ id: m.id, r: true }); }
     if (m.op === 'drop') return FILES.delete(m.fid);
+    if (m.op === 'info') return postMessage({ id: m.id, r: { wasm: wasmOK } });
     const f = FILES.get(m.fid);
     if (!f) throw new Error('File not loaded');
     if (m.op === 'tempo') { const R = region(f, m.region); return postMessage({ id: m.id, r: DSP.detectTempo(R.mono, f.sr, { ...m.opts, nov: R.nov }) }); }
@@ -1077,6 +1377,13 @@ onmessage = async ({ data: m }) => {
       if (!f.full) { const mono = DSP.mono(f.chs); f.full = { mono, nov: DSP.novelty(mono, f.sr) }; }
       const r = DSP.beatTrack(f.full.mono, f.sr, m.bpm, { nov: f.full.nov });
       return postMessage({ id: m.id, r: { beats: r.beats, downbeat: r.downbeat, downAlt: r.downAlt } });
+    }
+    if (m.op === 'preview') { // quick keyframe stretch so playback can start right away (hits stay on time)
+      const p = m.p, s = p.bpm / p.tgt, { chs } = region(f, p.region);
+      const out = p.mode === 'vari' ? DSP.varispeed(chs, s) : DSP.keyframeStretch(chs, f.sr, s, { hits: onsetsFor(f, p) });
+      let pk = 0; for (const c of out) for (let i = 0; i < c.length; i++) pk = Math.max(pk, Math.abs(c[i]));
+      if (pk > 0.999) for (const c of out) for (let i = 0; i < c.length; i++) c[i] *= 0.99 / pk;
+      return postMessage({ id: m.id, r: out }, out.map(c => c.buffer));
     }
     if (m.op === 'render') { const r = await render(f, m.p); return postMessage({ id: m.id, r }, r.out.map(c => c.buffer)); }
   } catch (e) { postMessage({ id: m.id, err: String((e && e.message) || e) }); }
@@ -1430,19 +1737,10 @@ cv.addEventListener('pointerup', endDrag);
 cv.addEventListener('pointercancel', endDrag);
 
 // ---------- playback ----------
-function stop() { if (player) { try { player.stop(); } catch (e) {} player = null; } }
-async function play(which) {
-  const f = files[sel]; if (!f) return;
-  ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
-  try { await ctx.resume(); } catch (e) {}
-  stop();
-  let chs = f.chs.map(c => c.subarray(f.region[0], f.region[1]));
-  if (which === 'res') {
-    $('msg').textContent = 'Rendering…';
-    try { chs = await processFile(f); } catch (e) { $('msg').textContent = e.message; return; }
-    $('msg').textContent = '';
-  }
-  const bpm = which === 'res' ? tgt() : f.bpm, n = chs[0].length, b = ctx.createBuffer(chs.length, n, f.sr);
+let gainNode = null, previewing = false;
+function stop() { previewing = false; play.token = null; if (player) { try { player.stop(); } catch (e) {} player = null; } }
+function makeBuf(f, chs, bpm) {
+  const n = chs[0].length, b = ctx.createBuffer(chs.length, n, f.sr);
   chs.forEach((c, i) => b.copyToChannel(c, i));
   if ($('tClick').getAttribute('aria-pressed') === 'true') {
     const step = 60 / bpm * f.sr, len = Math.round(0.02 * f.sr);
@@ -1452,14 +1750,62 @@ async function play(which) {
         for (let j = 0; j < len && o + j < n; j++) d[o + j] += 0.35 * Math.sin(2 * Math.PI * fr * j / f.sr) * (1 - j / len); }
     }
   }
-  const node = ctx.createBufferSource(); node.buffer = b;
+  return b;
+}
+// start a buffer; `at` = seconds into it, `fadeIn` = crossfade time when swapping in over another player
+function startBuf(b, which, at = 0, fadeIn = 0) {
+  const node = ctx.createBufferSource(), g = ctx.createGain(); node.buffer = b;
   node.loop = $('tLoop').getAttribute('aria-pressed') === 'true';
-  node.connect(ctx.destination); node.start();
-  node.onended = () => { if (player === node) player = null; };
-  player = node; playStart = ctx.currentTime; playDur = b.duration; playView = which;
+  node.connect(g); g.connect(ctx.destination);
+  const now = ctx.currentTime;
+  if (fadeIn && player) {
+    g.gain.setValueAtTime(0, now); g.gain.linearRampToValueAtTime(1, now + fadeIn);
+    const old = player, og = gainNode; og.gain.setValueAtTime(1, now); og.gain.linearRampToValueAtTime(0, now + fadeIn);
+    try { old.stop(now + fadeIn + 0.01); } catch (e) {}
+    old.onended = null;
+  }
+  node.start(now, at);
+  node.onended = () => { if (player === node) { player = null; previewing = false; } };
+  player = node; gainNode = g; playStart = now - at; playDur = b.duration; playView = which;
+}
+async function play(which) {
+  const f = files[sel]; if (!f) return;
+  ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+  try { await ctx.resume(); } catch (e) {}
+  stop();
+  if (which === 'orig' || hasOut(f)) {
+    const chs = which === 'res' ? f.out : f.chs.map(c => c.subarray(f.region[0], f.region[1]));
+    startBuf(makeBuf(f, chs, which === 'res' ? tgt() : f.bpm), which);
+  } else {
+    // full quality can take seconds: play a quick keyframe preview now, then swap in the full render at the same spot
+    const key = keyOf(f), p = JSON.parse(key);
+    if (outSec(f) > MAX_SEC) { $('msg').textContent = `The result would be ${(outSec(f) / 60).toFixed(1)} minutes long. The limit is 10.`; return; }
+    $('msg').textContent = 'Preview… full quality in a moment';
+    const token = {}; play.token = token;
+    let quick = null; // the worker runs jobs in order, so ask for the preview first
+    if (modeOf(f) !== 'vari' && !f.job) quick = call('preview', { fid: f.fid, p }).catch(() => null);
+    const full = processFile(f);
+    full.catch(e => { if (play.token === token) $('msg').textContent = e.message; });
+    const first = await Promise.race([full.then(o => ({ o, full: true }), () => null), quick ? quick.then(o => o && { o, full: false }) : new Promise(() => {})]);
+    if (play.token !== token || !first) return;
+    if (!first.full) {
+      startBuf(makeBuf(f, first.o, tgt()), 'res'); previewing = true;
+      const out = await full.catch(() => null);
+      if (play.token !== token || !out) return;
+      $('msg').textContent = '';
+      if (previewing && player) { // swap at the same position with a 20 ms crossfade
+        const t = ctx.currentTime - playStart, d = playDur, at = player.loop ? t % d : t;
+        previewing = false;
+        if (at < out[0].length / f.sr) startBuf(makeBuf(f, out, tgt()), 'res', at, 0.02);
+      }
+      render(); draw();
+    } else { $('msg').textContent = ''; startBuf(makeBuf(f, first.o, tgt()), 'res'); }
+  }
   if (!tool) view = which;
   render(); draw(); requestAnimationFrame(anim);
 }
+window.__bsInfo = () => call('info', {});
+window.__bsState = () => [$('msg').textContent, !!player, playView, previewing, !!files[sel] && !!hasOut(files[sel])]; // for tests
 $('pOrig').onclick = () => play('orig');
 $('pRes').onclick = () => play('res');
 $('pStop').onclick = () => { stop(); draw(); };
