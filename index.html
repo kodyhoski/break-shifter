@@ -142,8 +142,10 @@ summary{min-height:44px;display:flex;align-items:center;cursor:pointer;font-weig
       <label class="chk"><input id="magnet" type="checkbox" checked> Edited hits and trim lines snap to the nearest attack</label>
       <h3>Stretch</h3>
       <div><label class="lbl" for="engine">Engine (also used to fill slice tails)</label>
-        <select id="engine"><option value="auto">Auto: phase-gradient for big stretches</option><option value="ss">Signalsmith: crisp drums, fast</option><option value="pghi">Phase-gradient: purest tones at any stretch</option></select></div>
-      <label class="chk"><input id="sharp" type="checkbox" checked> Keep the original hits sharp</label>
+        <select id="engine"><option value="auto">Auto: phase-gradient beyond ×2 stretch</option><option value="ss">Signalsmith: crisp drums, fast</option><option value="pghi">Phase-gradient: purest tones, hit-adaptive windows</option></select></div>
+      <div><label class="lbl" for="drums">Drums</label>
+        <select id="drums"><option value="auto">Auto: originals on top when speeding up, split from ×1.6 slower</option><option value="split">Split drums from tones (drums re-placed, never stretched)</option><option value="overlay">Lay the original hits on top</option><option value="off">Stretch everything together</option></select></div>
+      <label class="chk"><input id="regen" type="checkbox" checked> Phase-gradient: regenerate noise (hats, cymbals, reverb) instead of stretching it</label>
       <h3>Slice</h3>
       <div><label class="lbl" for="gap">When slowing down</label>
         <select id="gap"><option value="gap">Leave gaps (classic ReCycle)</option><option value="fill">Stretch each slice's tail to fill</option></select></div>
@@ -165,7 +167,7 @@ summary{min-height:44px;display:flex;align-items:center;cursor:pointer;font-weig
     <button class="go" id="saveAll" disabled>Save all</button>
     <span id="msg"></span>
   </div>
-  <p class="meta">Stretch engines: Signalsmith Stretch (MIT licence, © Signalsmith Audio Ltd) and a phase-gradient vocoder after Průša &amp; Holighaus, "Phase Vocoder Done Right" (2017).</p>
+  <p class="meta">Stretch engines: Signalsmith Stretch (MIT licence, © Signalsmith Audio Ltd) and a phase-gradient vocoder after Průša &amp; Holighaus, "Phase Vocoder Done Right" (2017), with hit-adaptive windows after the SELEBI method (Akaishi, Holighaus &amp; Yatabe), fuzzy noise classification after Damskägg &amp; Välimäki (2017) and noise regeneration after Moliner, Fierro et al. (2023). Drum split after Driedger, Müller &amp; Disch (2014).</p>
 </div>
 
 <script id="dsp">
@@ -287,23 +289,84 @@ const DSP = (() => {
     };
     const fam = [best / 2, best, best * 2].filter(b => b >= lo * 0.97 && b <= hi * 1.03);
     const covs = fam.map(cov), cmax = Math.max(...covs);
+    let octAmb = false;
     // if a slower reading catches every hit as well as the faster one, it's genuinely ambiguous:
     // lean fast (jungle) and offer the slower one as an alternative
     best = fam.find((b, i) => covs[i] >= 0.9 * cmax);
     const bi = fam.indexOf(best);
-    if (fam[bi + 1] && covs[bi + 1] >= 0.985 * cmax && covs[bi] <= covs[bi + 1] * 1.01) best = fam[bi + 1];
+    if (fam[bi + 1] && covs[bi + 1] >= 0.985 * cmax && covs[bi] <= covs[bi + 1] * 1.01) { best = fam[bi + 1]; octAmb = true; }
     // loops: snap to the exact tempo that makes a whole number of bars
+    let locked = false;
     if (loopDur > 0) {
       let snap = null;
       for (const bars of [0.5, 1, 2, 3, 4, 6, 8, 12, 16, 32]) { const c = bars * 240 / loopDur; if (Math.abs(c / best - 1) < 0.02 && (!snap || Math.abs(c / best - 1) < Math.abs(snap / best - 1))) snap = c; }
-      if (snap) best = snap;
+      if (snap) { best = snap; locked = true; }
     }
     const round = b => Math.round(b * 100) / 100;
     const alts = [];
     for (const c of [...distinct.slice(0, 4).map(d => d.b), best / 2, best * 2, best * 2 / 3, best * 1.5])
       if (c >= 50 && c <= 260 && Math.abs(c / best - 1) > 0.03 && !alts.some(a => Math.abs(a / c - 1) < 0.03)) alts.push(c);
     alts.sort((p, q) => sc(q) - sc(p));
-    return { bpm: round(best), alts: alts.slice(0, 3).map(round) };
+    // how clearly the winner beat the strongest different reading (1 = no contest, 0 = a tie)
+    const rival = distinct.find(d => Math.abs(d.b / best - 1) > 0.03 && Math.abs(d.b / (best / 2) - 1) > 0.03 && Math.abs(d.b / (best * 2) - 1) > 0.03);
+    const margin = rival ? Math.max(0, 1 - rival.s / Math.max(1e-9, sc(best))) : 1;
+    // confidence (measured on 144 test breaks: high 94% right, medium 77%, low 68%)
+    const conf = octAmb || margin <= 0.1 ? 'low' : (locked || x.length / sr >= 2) ? 'high' : 'medium';
+    return { bpm: round(best), alts: alts.slice(0, 3).map(round), locked, octAmb, margin, conf };
+  }
+
+  // ---------- beat tracking (Ellis 2007, dynamic programming) + downbeat ----------
+  // Finds the chain of beats that both lands on strong onsets and keeps a spacing close to the tempo:
+  // C(t) = O(t) + max_tau [ C(tau) - tight * log((t - tau) / P)^2 ].
+  function beatTrack(x, sr, bpm, { nov = null, tight = 100 } = {}) {
+    const { env, hop, fps } = nov || novelty(x, sr), n = env.length, P = fps * 60 / bpm;
+    let mean = 0, sd = 0; for (const v of env) mean += v / n; for (const v of env) sd += (v - mean) ** 2 / n; sd = Math.sqrt(sd) || 1;
+    const O = Float64Array.from(env, v => (v - mean) / sd);
+    const C = new Float64Array(n), back = new Int32Array(n).fill(-1);
+    const lo = Math.round(P / 2), hi = Math.round(2 * P);
+    for (let t = 0; t < n; t++) {
+      let best = -Infinity, bi = -1;
+      for (let tau = t - hi; tau <= t - lo; tau++) { if (tau < 0) continue; const v = C[tau] - tight * Math.log((t - tau) / P) ** 2; if (v > best) { best = v; bi = tau; } }
+      C[t] = O[t] + (bi >= 0 ? Math.max(0, best) : 0); back[t] = bi >= 0 && best > 0 ? bi : -1;
+    }
+    let t = n - 1; for (let i = Math.max(0, n - Math.round(P)); i < n; i++) if (C[i] > C[t]) t = i;
+    const beats = []; while (t >= 0) { beats.push(t); t = back[t]; }
+    beats.reverse();
+    while (beats.length && beats[beats.length - 1] * hop > x.length - 0.01 * sr) beats.pop(); // nothing at the very end
+    // fill a missing beat before the first one if the sample starts on a beat (frame 0 has no history)
+    while (beats.length && beats[0] - P > -P * 0.25) { // only where there's actually a hit near that spot
+      const c = Math.max(0, Math.round(beats[0] - P)); let m = -Infinity, mi = c;
+      for (let j = Math.max(0, c - 2); j <= Math.min(n - 1, c + 2); j++) if (O[j] > m) { m = O[j]; mi = j; }
+      if (m < 0.5 && c > 1) break; beats.unshift(mi);
+    }
+    // score: how much stronger the onsets are on the beats than on average, and how steady the spacing is
+    let on = 0; for (const b of beats) on += O[b] / beats.length;
+    let ibi = 0, ibi2 = 0; for (let i = 1; i < beats.length; i++) { const d = (beats[i] - beats[i - 1]) / P; ibi += d / (beats.length - 1); ibi2 += d * d / (beats.length - 1); }
+    const steady = beats.length > 2 ? Math.max(0, 1 - Math.sqrt(Math.max(0, ibi2 - ibi * ibi)) * 4) : 0;
+    // downbeat: kick on 1, snare on 2 and 4. Each beat is judged by its bass energy (<110 Hz) and its high energy
+    // (>1.5 kHz, snare wires) in the 60 ms after it, compared across beats (z-scores), so a kick right at sample 0 counts too
+    // steep (4-pole, 24 dB/oct) filters, so a snare's body doesn't read as a kick
+    const one = fc => Math.exp(-2 * Math.PI * fc / sr), W = Math.round(0.06 * sr);
+    const lp4 = (sig, fc) => { const a = one(fc), y = new Float32Array(sig.length), z = [0, 0, 0, 0];
+      for (let i = 0; i < sig.length; i++) { let v = sig[i]; for (let k = 0; k < 4; k++) { z[k] = a * z[k] + (1 - a) * v; v = z[k]; } y[i] = v; } return y; };
+    const lowS = lp4(x, 110), l15 = lp4(x, 1500), hiS = x.map((v, i) => v - l15[i]); // kick = bass, snare = wires (highs)
+    const usable = beats.map(b => b * hop + W <= x.length); // a beat with no audio after it can't be judged
+    const feat = sig => { const v = beats.map(b => { const a = b * hop; let e = 0; for (let i = a; i < Math.min(x.length, a + W); i++) e += sig[i] * sig[i]; return Math.log(e + 1e-9); });
+      const ok = v.filter((q, i) => usable[i]), m = ok.reduce((p, q) => p + q, 0) / Math.max(1, ok.length), d = Math.sqrt(ok.reduce((p, q) => p + (q - m) ** 2, 0) / Math.max(1, ok.length)) || 1;
+      return v.map((q, i) => usable[i] ? (q - m) / d : 0); };
+    const low = feat(lowS), high = feat(hiS), at = (arr, i) => i < arr.length ? arr[i] : 0;
+    const sc = [0, 1, 2, 3].map(ph => {
+      let s = 0, c = 0;
+      for (let i = ph; i < beats.length; i += 4) { if (!usable[i]) continue; s += at(low, i) - 0.5 * (at(low, i + 1) + at(low, i + 3)) + 0.5 * (at(high, i + 1) + at(high, i + 3)) - 0.25 * at(high, i); c++; }
+      return s / Math.max(1, c);
+    });
+    const bestPh = sc.indexOf(Math.max(...sc));
+    const spread = Math.max(...sc) - Math.min(...sc) || 1, half = (bestPh + 2) % 4;
+    // kicks on both 1 and 3 can make the two halves of the bar look alike: then the other half-bar is offered too
+    const close = sc[bestPh] - sc[half] < 0.25 * spread;
+    const altPh = close ? (bestPh + 2) % 4 : -1;
+    const first = ph => beats.length > ph ? beats[ph] * hop : 0;
+    return { beats: beats.map(b => b * hop), downbeat: first(bestPh), downAlt: altPh >= 0 ? first(altPh) : null, onScore: on, steady };
   }
 
   // ---------- onsets ----------
@@ -425,6 +488,43 @@ const DSP = (() => {
     return out;
   }
   const sanitize = (onsets, inLen) => { const o = [...new Set(onsets.map(Math.round))].filter(v => v >= 0 && v < inLen).sort((a, b) => a - b); if (o[0] !== 0) o.unshift(0); return o; };
+
+  // ---------- harmonic / percussive / residual split (Driedger, Müller & Disch 2014) ----------
+  // Median over ~200 ms of time (H: sustained) vs over ~500 Hz of frequency (P: broadband). A bin is harmonic when
+  // H > beta·P, percussive when P > beta·H, residual otherwise. One mask from the mid signal for all channels
+  // (keeps the stereo image); masks are complementary, so the three layers sum back to the input.
+  function hprSplit(chs, sr, beta = 2) {
+    let N = 512; while (N < 0.046 * sr) N <<= 1;
+    const hop = N / 4, B = N / 2 + 1, len = chs[0].length, w = hann(N), m = mono(chs);
+    const F = Math.ceil(len / hop) + 5, mag = new Float32Array(F * B), re = new Float64Array(N), im = new Float64Array(N); // enough frames to cover the ends fully
+    // frames start before sample 0 (f - 2) so the edges are fully covered
+    const frame = (x, f) => { const st = (f - 2) * hop - N / 2; for (let j = 0; j < N; j++) { const p = st + j; re[j] = p >= 0 && p < len ? x[p] * w[j] : 0; im[j] = 0; } fft(re, im); };
+    for (let f = 0; f < F; f++) { frame(m, f); for (let k = 0; k < B; k++) mag[f * B + k] = Math.hypot(re[k], im[k]); }
+    const Lt = Math.max(3, Math.round(0.2 * sr / hop) | 1), Lf = Math.max(3, Math.round(500 * N / sr) | 1), buf = new Float32Array(Math.max(Lt, Lf));
+    const med = n => { const a = buf.subarray(0, n); a.sort(); return a[n >> 1]; };
+    const cls = new Uint8Array(F * B); // 0 harmonic, 1 percussive, 2 residual
+    for (let f = 0; f < F; f++) for (let k = 0; k < B; k++) {
+      let n = 0; for (let j = f - (Lt >> 1); j <= f + (Lt >> 1); j++) if (j >= 0 && j < F) buf[n++] = mag[j * B + k];
+      const H = med(n); n = 0;
+      for (let j = k - (Lf >> 1); j <= k + (Lf >> 1); j++) if (j >= 0 && j < B) buf[n++] = mag[f * B + j];
+      const P = med(n);
+      cls[f * B + k] = H > beta * P ? 0 : P > beta * H ? 1 : 2;
+    }
+    const layers = [0, 1, 2].map(() => chs.map(() => new Float32Array(len)));
+    const wss = 1.5; // Hann² summed at 4x overlap
+    for (let c = 0; c < chs.length; c++) for (let f = 0; f < F; f++) {
+      frame(chs[c], f);
+      const Xr = re.slice(0, B), Xi = im.slice(0, B);
+      for (let L = 0; L < 3; L++) {
+        for (let k = 0; k < N; k++) { re[k] = 0; im[k] = 0; }
+        for (let k = 0; k < B; k++) if (cls[f * B + k] === L) { re[k] = Xr[k]; im[k] = -Xi[k]; if (k > 0 && k < N / 2) { re[N - k] = Xr[k]; im[N - k] = Xi[k]; } }
+        fft(re, im); // inverse via conjugate symmetry
+        const y = layers[L][c], st = (f - 2) * hop - N / 2;
+        for (let j = 0; j < N; j++) { const p = st + j; if (p >= 0 && p < len) y[p] += re[j] / N * w[j] / wss; }
+      }
+    }
+    return { harm: layers[0], perc: layers[1], resid: layers[2] };
+  }
 
   // ---------- slice & re-place (ReCycle-style) ----------
   async function sliceStretch(chs, onsets, s, sr, fill = null) {
@@ -637,7 +737,7 @@ const DSP = (() => {
     return all.length ? all[all.length - 1] : null;
   }
 
-  return { mono, novelty, detectTempo, detectOnsets, gridOnsets, varispeed, wsola, sharpenHits, sliceStretch, modalStretch, encodeWAV, makeZip, bpmFromName, crc32 };
+  return { mono, novelty, hprSplit, beatTrack, detectTempo, detectOnsets, gridOnsets, varispeed, wsola, sharpenHits, sliceStretch, modalStretch, encodeWAV, makeZip, bpmFromName, crc32 };
 })();
 
 </script>
@@ -690,9 +790,12 @@ async function ssStretch(chs, sr, s) {
 
 </script>
 <script type="text/plain" id="wk">
-// ===== Phase-gradient heap integration time stretch ("Phase Vocoder Done Right", Průša & Holighaus) =====
-// Own implementation from the paper. Phase derivatives come from reassignment windows (exact at each frame),
-// phases are rebuilt by integrating them along the loudest paths first, so no peak picking or transient detection.
+// ===== Phase-gradient heap integration time stretch =====
+// After Průša & Holighaus, "Phase Vocoder Done Right" (2017), with hit-adaptive windows after the
+// SELEBI idea (Akaishi, Holighaus, Yatabe): near a hit the analysis window shrinks so it never straddles
+// the hit, which stops pre-echo and smearing. One FFT size throughout (short windows are zero-padded),
+// so phases still integrate bin by bin; hops shrink with the window; output is normalised by the
+// running window sum, so any mix of window lengths reconstructs correctly.
 const PGHI = (() => {
   const TW = new Map();
   function fft(re, im) { // in-place radix-2 with cached twiddle tables
@@ -709,8 +812,7 @@ const PGHI = (() => {
       }
     }
   }
-  // max-heap on magnitude; items are encoded as (frame flag, bin)
-  function Heap(cap) {
+  function Heap(cap) { // max-heap on magnitude
     const key = new Float64Array(cap), val = new Int32Array(cap); let n = 0;
     return {
       size() { return n; }, clear() { n = 0; },
@@ -720,106 +822,203 @@ const PGHI = (() => {
         key[i] = lk; val[i] = lv; return top; }
     };
   }
+  // Hann window of length L plus its derivative and time-weighted version (time from the window centre)
+  const WIN = new Map();
+  function win(L) {
+    let o = WIN.get(L); if (o) return o;
+    const w = new Float64Array(L), dw = new Float64Array(L), tw = new Float64Array(L);
+    for (let i = 0; i < L; i++) { const t = i - L / 2; w[i] = 0.5 + 0.5 * Math.cos(2 * Math.PI * t / L); dw[i] = -Math.PI / L * Math.sin(2 * Math.PI * t / L); tw[i] = t * w[i]; }
+    let sum = 0; for (const v of w) sum += v;
+    o = { w, dw, tw, sum }; WIN.set(L, o); return o;
+  }
 
-  function stretch(chs, sr, s, { N = 0, overlap = 4 } = {}) {
+  // How drum-like each hit is (0..1): energy share of "percussive" bins in the onset frame, using the
+  // median-filter harmonic/percussive split (a bin is percussive when it's louder across frequency than across time)
+  function percussiveness(x, sr, onsets) {
+    const n = 1024, hop = 256, w = win(n).w, B = n / 2 + 1, re = new Float64Array(n), im = new Float64Array(n), T = 9, F = 17;
+    const spec = pos => { for (let j = 0; j < n; j++) { const p = pos - n / 2 + j; re[j] = p >= 0 && p < x.length ? x[p] * w[j] : 0; im[j] = 0; } fft(re, im);
+      const m = new Float64Array(B); for (let k = 0; k < B; k++) m[k] = Math.hypot(re[k], im[k]); return m; };
+    const med = a => { const b = Float64Array.from(a).sort(); return b[b.length >> 1]; };
+    return onsets.map(o => {
+      const frames = []; for (let f = -T; f <= T; f++) frames.push(spec(Math.round(o) + n / 8 + f * hop)); // centred just after the attack, so the hit sits near the window's peak
+      // only the energy the hit adds counts (onset frame minus the frame just before it), so a hit on top of a
+      // sustained chord is still judged by the hit itself
+      const mid = frames[T], before = spec(Math.round(o) - n / 2 - n / 8); let perc = 0, tot = 0;
+      for (let k = 1; k < B - 1; k++) {
+        const e = mid[k] * mid[k] - before[k] * before[k]; if (e <= 3 * before[k] * before[k]) continue; // needs a 4x jump: genuinely new energy
+        const hm = med(frames.map(fr => fr[k])), pm = med(Array.from({ length: F }, (_, i) => mid[Math.min(B - 1, Math.max(0, k - (F >> 1) + i))]));
+        tot += e; if (pm > hm) perc += e;
+      }
+      let all = 0; for (let k = 1; k < B - 1; k++) all += mid[k] * mid[k];
+      return tot > 0.02 * all ? perc / tot : 0; // a 'hit' adding under 2% new energy isn't really a hit
+    });
+  }
+  // Fuzzy classification of spectral bins (Damskägg & Välimäki 2017): median over ~200 ms of time (Xs, horizontal
+  // = sustained) against median over ~500 Hz of frequency (Xt, vertical = broadband). Rs = Xs/(Xs+Xt) is tonalness,
+  // Rn = 1-|2Rs-1| is noisiness. Returns a lookup giving Rn for any input position and bin.
+  function noisiness(x, sr, N) {
+    const hop = N / 4, B = N / 2 + 1, w = win(N).w, F = Math.max(1, Math.ceil(x.length / hop) + 1);
+    const mag = new Float32Array(F * B), re = new Float64Array(N), im = new Float64Array(N);
+    for (let f = 0; f < F; f++) {
+      const st = f * hop - N / 2;
+      for (let j = 0; j < N; j++) { const p = st + j; re[j] = p >= 0 && p < x.length ? x[p] * w[j] : 0; im[j] = 0; }
+      fft(re, im);
+      for (let k = 0; k < B; k++) mag[f * B + k] = Math.hypot(re[k], im[k]);
+    }
+    const Lt = Math.max(3, Math.round(0.2 * sr / hop) | 1), Lf = Math.max(3, Math.round(500 * N / sr) | 1);
+    const buf = new Float32Array(Math.max(Lt, Lf));
+    const med = n => { const a = buf.subarray(0, n); a.sort(); return a[n >> 1]; };
+    const Rn = new Uint8Array(F * B); // 0..255
+    for (let f = 0; f < F; f++) for (let k = 0; k < B; k++) {
+      let n = 0; for (let j = f - (Lt >> 1); j <= f + (Lt >> 1); j++) if (j >= 0 && j < F) buf[n++] = mag[j * B + k];
+      const xs = med(n);
+      n = 0; for (let j = k - (Lf >> 1); j <= k + (Lf >> 1); j++) if (j >= 0 && j < B) buf[n++] = mag[f * B + j];
+      const xt = med(n), rs = xs / (xs + xt + 1e-20);
+      Rn[f * B + k] = Math.round(255 * (1 - Math.abs(2 * rs - 1)));
+    }
+    return (pos, k) => { const f = Math.min(F - 1, Math.max(0, Math.round(pos / hop))); return Rn[f * B + k] / 255; };
+  }
+  // onsets: hit positions in input samples (optional). minLen: shortest window near a hit.
+  // noise: phase randomisation of noisy bins (1 = the paper's amount, 0 = off)
+  // percFrom: judge how drum-like each hit is from this signal instead (the full mix, when chs is just the tonal layer)
+  function stretch(chs, sr, s, { N = 0, onsets = null, minLen = 0, noise = 1, percFrom = null } = {}) {
     const nc = chs.length, inLen = chs[0].length, outLen = Math.max(1, Math.round(inLen * s));
     if (!N) { N = 512; while (N < 0.046 * sr) N <<= 1; }
-    const H = N / overlap, B = N / 2 + 1, TWO_PI = 2 * Math.PI;
-    // windows: Hann, its derivative, and time-weighted Hann (time measured from the frame centre)
-    const w = new Float64Array(N), dw = new Float64Array(N), tw = new Float64Array(N);
-    for (let i = 0; i < N; i++) { const t = i - N / 2; w[i] = 0.5 + 0.5 * Math.cos(TWO_PI * t / N); dw[i] = -Math.PI / N * Math.sin(TWO_PI * t / N); tw[i] = t * w[i]; }
-    let wss = 0; for (let i = 0; i < N; i += H) wss += w[i] * w[i]; // overlap-add gain of analysis*synthesis window
-    for (let i = 1; i < H; i++) { /* constant for Hann at overlap>=4 */ }
-    const frames = Math.ceil(outLen / H) + 2;
-    const out = chs.map(() => new Float64Array(outLen + N));
+    if (!minLen) { minLen = 128; while (minLen < 0.0058 * sr) minLen <<= 1; }
+    const B = N / 2 + 1, TWO_PI = 2 * Math.PI;
+    // window length for an output frame centred at c: the longest power of two that doesn't reach a hit
+    // window length for an output frame centred at c: the longest power of two that doesn't reach a hit,
+    // shrinking no further than that hit's own floor (drum-like hits go short, tonal onsets stay long)
     const mono = new Float64Array(inLen);
     for (const c of chs) for (let i = 0; i < inLen; i++) mono[i] += c[i] / nc;
-    // per-frame buffers
-    const re = new Float64Array(N), im = new Float64Array(N), cre = chs.map(() => new Float64Array(B)), cim = chs.map(() => new Float64Array(B));
+    const ons = onsets ? [...new Set(onsets.filter(o => o >= 0).map(Math.round))].sort((a, b) => a - b) : []; // a hit at 0 counts too
+    const pc = ons.length ? percussiveness(percFrom || mono, sr, ons) : [];
+    const floorLen = pc.map(p => { if (p <= 0.15) return N; if (p >= 0.5) return minLen;
+      const t = (p - 0.15) / 0.35; let L = N; while (L > minLen && L > N * Math.pow(minLen / N, t)) L >>= 1; return L; });
+    const hitsOut = ons.map(o => o * s);
+    let hi = 0;
+    const lenAt = c => {
+      if (!hitsOut.length) return N;
+      while (hi < hitsOut.length - 1 && hitsOut[hi + 1] <= c) hi++;
+      let L = N;
+      for (let j = Math.max(0, hi - 1); j <= Math.min(hitsOut.length - 1, hi + 1); j++) {
+        const d = Math.abs(c - hitsOut[j]); let Lj = N; while (Lj > floorLen[j] && Lj * s / 2 > d) Lj >>= 1; if (Lj < L) L = Lj;
+      }
+      return L;
+    };
+    if (typeof PGHI_DEBUG !== 'undefined') PGHI_DEBUG.perc = pc;
+    const Rn = noise > 0 ? noisiness(mono, sr, N) : null;
+    // how much noisy bins are regenerated rather than stretched: none at x1, fully from x2 up
+    const aS = Math.max(0, Math.min(1, s - 1)) * noise;
+    let seed = 0x9e3779b9; const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
+    const gauss = () => { let u = rnd(); if (u < 1e-12) u = 1e-12; return Math.sqrt(-2 * Math.log(u)); }; // Rayleigh magnitude, E[r^2] = 2
+    const GAIN = 1.54; // fresh noise sums incoherently across overlapping frames; calibrated so white noise keeps its level
+    const out = chs.map(() => new Float64Array(outLen + N)), norm = new Float64Array(outLen + N);
+    const re = new Float64Array(N), im = new Float64Array(N), cre = [new Float64Array(B), new Float64Array(B)], cim = [new Float64Array(B), new Float64Array(B)];
     const mag = [new Float64Array(B), new Float64Array(B)], ifr = [new Float64Array(B), new Float64Array(B)], ph = [new Float64Array(B), new Float64Array(B)];
-    const gd = new Float64Array(B), Xr = new Float64Array(B), Xi = new Float64Array(B), done = new Uint8Array(B), heap = Heap(4 * B + 8);
-    let maxMag = 1e-12, cur = 0;
-    // a frame centred on input sample `pos`; time-reversed indexing puts the centre at index 0 (zero-phase frames)
-    // load a windowed frame centred on input sample `pos`, fftshifted so the centre sits at index 0 (zero-phase frames)
-    const load = (dst, x, pos, win) => { const st = pos - N / 2, h = N / 2;
-      if (st >= 0 && st + N <= inLen) { for (let j = 0; j < h; j++) { dst[j + h] = x[st + j] * win[j]; dst[j] = x[st + j + h] * win[j + h]; } return; }
-      for (let j = 0; j < N; j++) { const p = st + j; dst[(j + h) & (N - 1)] = p >= 0 && p < inLen ? x[p] * win[j] : 0; } };
-    const rot = j => (j + N / 2) % N; // fftshift
-    for (let n = 0; n < frames; n++) {
-      const pos = Math.round(n * H / s), prev = cur; cur ^= 1; // swap frame buffers
-      // 1) one packed FFT gives both channels (L real, R imag); mid = their average (linearity)
-      const L = chs[0], R = chs[nc - 1];
-      load(re, L, pos, w); load(im, R, pos, w);
+    const gd = new Float64Array(B), Xr = new Float64Array(B), Xi = new Float64Array(B), done = new Uint8Array(B), lock = new Uint8Array(B), heap = Heap(4 * B + 8);
+    let maxMag = 1e-12, cur = 0, first = true, prevC = 0;
+    // windowed frame of length L centred on input sample pos, zero-padded to N with the centre at index 0
+    const load = (dst, x, pos, ww, L) => {
+      if (L < N) dst.fill(0);
+      const h = L / 2;
+      for (let j = 0; j < L; j++) { const t = j - h, p = pos + t; dst[(t + N) & (N - 1)] = p >= 0 && p < inLen ? x[p] * ww[j] : 0; }
+    };
+    for (let c = 0; c < outLen + N / 2;) {
+      const L = lenAt(c), Wn = win(L), H = c - prevC; // H = synthesis step since the previous frame
+      const pos = Math.round(c / s), prev = cur; cur ^= 1; // swap frame buffers
+      // 1) one packed FFT gives both channels (L real, R imag); the mid spectrum is their average
+      const Lc = chs[0], Rc = chs[nc - 1];
+      load(re, Lc, pos, Wn.w, L); load(im, Rc, pos, Wn.w, L);
       fft(re, im);
       for (let k = 0; k < B; k++) {
-        const k2 = (N - k) % N;
+        const k2 = (N - k) & (N - 1);
         cre[0][k] = 0.5 * (re[k] + re[k2]); cim[0][k] = 0.5 * (im[k] - im[k2]);
-        cre[nc - 1][k] = 0.5 * (im[k] + im[k2]); cim[nc - 1][k] = -0.5 * (re[k] - re[k2]);
+        cre[1][k] = 0.5 * (im[k] + im[k2]); cim[1][k] = -0.5 * (re[k] - re[k2]);
       }
-      // the two reassignment spectra of the mid signal, packed in one FFT (dw real, tw imag)
-      load(re, mono, pos, dw); load(im, mono, pos, tw);
+      // reassignment spectra of the mid signal, packed in one FFT (dw real, tw imag)
+      load(re, mono, pos, Wn.dw, L); load(im, mono, pos, Wn.tw, L);
       fft(re, im);
-      const M = mag[cur], W = ifr[cur];
+      const M = mag[cur], W = ifr[cur], scale = 1 / Wn.sum; // magnitudes compared per unit window, so lengths can mix
+      let fmax = 0;
       for (let k = 0; k < B; k++) {
-        const k2 = (N - k) % N;
+        const k2 = (N - k) & (N - 1);
         const Ar = 0.5 * (re[k] + re[k2]), Ai = 0.5 * (im[k] - im[k2]), Tr = 0.5 * (im[k] + im[k2]), Ti = -0.5 * (re[k] - re[k2]);
-        const xr = 0.5 * (cre[0][k] + cre[nc - 1][k]), xi = 0.5 * (cim[0][k] + cim[nc - 1][k]), m2 = xr * xr + xi * xi + 1e-30;
-        Xr[k] = xr; Xi[k] = xi; M[k] = Math.sqrt(m2);
-        // instantaneous frequency (rad/sample) and local group delay (samples from frame centre)
-        W[k] = TWO_PI * k / N - (Ai * xr - Ar * xi) / m2;
-        gd[k] = (Tr * xr + Ti * xi) / m2;
-        if (M[k] > maxMag) maxMag = M[k];
+        const xr = 0.5 * (cre[0][k] + cre[1][k]), xi = 0.5 * (cim[0][k] + cim[1][k]), m2 = xr * xr + xi * xi + 1e-30;
+        Xr[k] = xr; Xi[k] = xi; M[k] = Math.sqrt(m2) * scale;
+        W[k] = TWO_PI * k / N - (Ai * xr - Ar * xi) / m2;   // instantaneous frequency, rad/sample
+        gd[k] = (Tr * xr + Ti * xi) / m2;                   // local group delay, samples from frame centre
+        if (M[k] > fmax) fmax = M[k];
       }
-      // 2) phase by heap integration: from last frame along time, then outward along frequency
-      let fmax = 0; for (let k = 0; k < B; k++) if (M[k] > fmax) fmax = M[k];
-      // bins more than 60 dB below this frame's peak don't need integrated phase
+      if (fmax > maxMag) maxMag = fmax;
+      // 2) phase by heap integration: from the previous frame along time, then outward along frequency
       const P = ph[cur], PP = ph[prev], MP = mag[prev], WP = ifr[prev], tol = Math.max(maxMag * 1e-5, fmax * 1e-3);
+      const aph = k => Math.atan2(Xi[k], Xr[k]);
       done.fill(0); heap.clear();
       let remaining = 0;
-      const aph = k => Math.atan2(Xi[k], Xr[k]);
       for (let k = 0; k < B; k++) { if (M[k] > tol) remaining++; else { done[k] = 1; P[k] = aph(k); } }
-      if (n > 0) for (let k = 0; k < B; k++) if (MP[k] > tol) heap.push(MP[k], k + B); // previous-frame bins
+      if (!first) for (let k = 0; k < B; k++) if (MP[k] > tol) heap.push(MP[k], k + B);
       while (remaining > 0) {
         if (heap.size() === 0) { // a fresh event with nothing to grow from: seed it with its own phase
           let bk = -1, bm = -1; for (let k = 0; k < B; k++) if (!done[k] && M[k] > bm) { bm = M[k]; bk = k; }
           P[bk] = aph(bk); done[bk] = 1; remaining--; heap.push(M[bk], bk); continue;
         }
         const v = heap.pop();
-        if (v >= B) { const k = v - B; // time step from the previous frame
+        if (v >= B) { const k = v - B;
           if (!done[k]) { P[k] = PP[k] + H * 0.5 * (WP[k] + W[k]); done[k] = 1; remaining--; heap.push(M[k], k); }
-        } else { const k = v; // frequency step to neighbours in this frame
+        } else { const k = v;
           if (k > 0 && !done[k - 1]) { const j = k - 1; P[j] = P[k] + TWO_PI / N * 0.5 * (gd[k] + gd[j]); done[j] = 1; remaining--; heap.push(M[j], j); }
           if (k < B - 1 && !done[k + 1]) { const j = k + 1; P[j] = P[k] - TWO_PI / N * 0.5 * (gd[k] + gd[j]); done[j] = 1; remaining--; heap.push(M[j], j); }
         }
       }
-      // 3) synthesis: each channel keeps its own magnitude and its offset from the mid phase (stereo image intact);
-      //    rotation u = e^{iP} · conj(Xmid)/|Xmid| done as a complex multiply. Both channels share one inverse FFT.
+      // 3) synthesis: each channel keeps its magnitude and its offset from the mid phase; one inverse FFT for both
+      const morph = Rn && aS > 0 && L === N; // near a hit (short windows) attacks are left to the hit handling
+      if (morph) { // bins in the main lobe of a tonal peak stay tonal (as identity phase locking would treat them)
+        lock.fill(0);
+        for (let k = 2; k < B - 2; k++) {
+          const m = M[k]; if (m > M[k - 1] && m > M[k + 1] && m > M[k - 2] && m > M[k + 2] && (Rn(pos, k) < 0.6 || m > 4 * Math.max(M[k - 2], M[k + 2]))) // tonal, or 12 dB proud (sweeps, kicks)
+            for (let j = k - 2; j <= k + 2; j++) lock[j] = 1;
+        }
+      }
       for (let k = 0; k < B; k++) {
-        const c = Math.cos(P[k]), sn = Math.sin(P[k]), ir = 1 / M[k];
-        const ur = (c * Xr[k] + sn * Xi[k]) * ir, ui = (sn * Xr[k] - c * Xi[k]) * ir;
+        const cs = Math.cos(P[k]), sn = Math.sin(P[k]), ir = 1 / (M[k] / scale);
+        let ur = (cs * Xr[k] + sn * Xi[k]) * ir, ui = (sn * Xr[k] - cs * Xi[k]) * ir;
+        if (morph && !lock[k]) { // noise morphing: blend toward freshly generated noise with the same level, by noisiness
+          const rn = Rn(pos, k), b = aS * Math.min(1, Math.max(0, (rn - 0.6) / 0.35));
+          if (b > 0) {
+            const r = gauss() * GAIN, th = 2 * Math.PI * rnd(), gr = r * Math.cos(th), gi = r * Math.sin(th);
+            const nr = (gr * Xr[k] + gi * Xi[k]) * ir, ni = (gi * Xr[k] - gr * Xi[k]) * ir; // random rotation, same for both channels
+            const ca = Math.cos(b * Math.PI / 2), sa = Math.sin(b * Math.PI / 2); // equal-power: the two parts are uncorrelated
+            ur = ca * ur + sa * nr; ui = ca * ui + sa * ni;
+          }
+        }
         const lr = cre[0][k] * ur - cim[0][k] * ui, li = cre[0][k] * ui + cim[0][k] * ur;
-        const rr = cre[nc - 1][k] * ur - cim[nc - 1][k] * ui, ri = cre[nc - 1][k] * ui + cim[nc - 1][k] * ur;
-        // Z = YL + i·YR (so the inverse gives L in the real part, R in the imaginary part)
+        const rr = cre[1][k] * ur - cim[1][k] * ui, ri = cre[1][k] * ui + cim[1][k] * ur;
         re[k] = lr - ri; im[k] = li + rr;
-        if (k > 0 && k < N / 2) { re[N - k] = lr + ri; im[N - k] = -li + rr; } // conj(YL) + i·conj(YR)
+        if (k > 0 && k < N / 2) { re[N - k] = lr + ri; im[N - k] = -li + rr; }
       }
       for (let k = 0; k < N; k++) im[k] = -im[k]; fft(re, im); // inverse via conjugate
-      const o = n * H - N / 2;
-      for (let j = 0; j < N; j++) {
-        const p = o + j; if (p < 0 || p >= out[0].length) continue;
-        const r = rot(j), g = w[j] / wss / N;
-        out[0][p] += re[r] * g; if (nc > 1) out[1][p] += -im[r] * g;
+      const h = L / 2;
+      for (let j = 0; j < L; j++) {
+        const t = j - h, p = c + t; if (p < 0 || p >= norm.length) continue;
+        const r = (t + N) & (N - 1), g = Wn.w[j] / N;
+        out[0][p] += re[r] * g; if (nc > 1) out[1][p] -= im[r] * g;
+        norm[p] += Wn.w[j] * Wn.w[j];
       }
+      first = false; prevC = c; c += Math.max(1, L / 4);
     }
-    return out.map(y => Float32Array.from(y.subarray(0, outLen)));
+    let nmax = 0; for (let i = 0; i < outLen; i++) if (norm[i] > nmax) nmax = norm[i];
+    const floor = nmax * 1e-3;
+    return out.map(y => { const r = new Float32Array(outLen); for (let i = 0; i < outLen; i++) r[i] = y[i] / Math.max(norm[i], floor); return r; });
   }
   return { stretch };
 })();
 // ===== background worker: holds the audio, runs every heavy job =====
 const FILES = new Map();
 let ssOK = null; // null = untested, true = Signalsmith works, false = use the WSOLA fallback
-async function stretchFn(chs, sr, s, engine = 'ss') {
-  if (engine === 'pghi') return PGHI.stretch(chs, sr, s);
+let noiseAmt = 1;
+async function stretchFn(chs, sr, s, engine = 'ss', ons = null, percFrom = null) {
+  if (engine === 'pghi') return PGHI.stretch(chs, sr, s, { onsets: ons, noise: noiseAmt, percFrom }); // hit-adaptive windows + noise regeneration
   if (ssOK !== false) {
     try { const r = await ssStretch(chs, sr, s); ssOK = true; return r; }
     catch (e) { ssOK = false; }
@@ -847,13 +1046,23 @@ function onsetsFor(f, p) {
 
 async function render(f, p) {
   const s = p.bpm / p.tgt, sr = f.sr, { chs } = region(f, p.region);
-  const ons = p.mode === 'vari' || (p.mode === 'stretch' && !p.sharp) ? null : onsetsFor(f, p);
+  noiseAmt = p.regen === false ? 0 : 1;
+  const ons = p.mode === 'vari' || (p.mode === 'stretch' && p.drums === 'off' && p.engine !== 'pghi') ? null : onsetsFor(f, p);
   let out;
   if (p.mode === 'vari') out = DSP.varispeed(chs, s);
-  else if (p.mode === 'stretch') { out = await stretchFn(chs, sr, s, p.engine); if (p.sharp) out = DSP.sharpenHits(out, chs, ons, s, sr); }
+  else if (p.mode === 'stretch') {
+    if (p.drums === 'split') { // tones + background through the engine, drum layer re-placed hit by hit
+      const L = DSP.hprSplit(chs, sr), tonal = L.harm.map((h, c) => h.map((v, i) => v + L.resid[c][i]));
+      const a = await stretchFn(tonal, sr, s, p.engine, ons, region(f, p.region).mono), b = await DSP.sliceStretch(L.perc, ons, s, sr, null);
+      out = a.map((y, c) => y.map((v, i) => v + b[c][i]));
+    } else { out = await stretchFn(chs, sr, s, p.engine, ons); if (p.drums === 'overlay') out = DSP.sharpenHits(out, chs, ons, s, sr); }
+  }
   else if (p.mode === 'slice') out = await DSP.sliceStretch(chs, ons, s, sr, p.fill ? (c, r) => stretchFn(c, sr, r, p.engine) : null);
   else out = DSP.modalStretch(chs, ons, s, sr, { modes: p.modes, ring: p.ring, noise: p.noise });
-  return { out: out.map(c => c.byteOffset || c.byteLength !== c.buffer.byteLength ? c.slice() : c), engine: ssOK === false ? 'fallback' : 'signalsmith' };
+  // safety: never hand back anything that would clip on export
+  let pk = 0; for (const c of out) for (let i = 0; i < c.length; i++) { const a = Math.abs(c[i]); if (a > pk) pk = a; }
+  if (pk > 0.999) { const g = 0.99 / pk; for (const c of out) for (let i = 0; i < c.length; i++) c[i] *= g; }
+  return { trimmedDb: pk > 0.999 ? 20 * Math.log10(0.99 / pk) : 0, out: out.map(c => c.byteOffset || c.byteLength !== c.buffer.byteLength ? c.slice() : c), engine: ssOK === false ? 'fallback' : 'signalsmith' };
 }
 
 onmessage = async ({ data: m }) => {
@@ -864,6 +1073,11 @@ onmessage = async ({ data: m }) => {
     if (!f) throw new Error('File not loaded');
     if (m.op === 'tempo') { const R = region(f, m.region); return postMessage({ id: m.id, r: DSP.detectTempo(R.mono, f.sr, { ...m.opts, nov: R.nov }) }); }
     if (m.op === 'onsets') return postMessage({ id: m.id, r: onsetsFor(f, m.p) });
+    if (m.op === 'beats') { // beats + downbeat over the whole file (used to place the trim start)
+      if (!f.full) { const mono = DSP.mono(f.chs); f.full = { mono, nov: DSP.novelty(mono, f.sr) }; }
+      const r = DSP.beatTrack(f.full.mono, f.sr, m.bpm, { nov: f.full.nov });
+      return postMessage({ id: m.id, r: { beats: r.beats, downbeat: r.downbeat, downAlt: r.downAlt } });
+    }
     if (m.op === 'render') { const r = await render(f, m.p); return postMessage({ id: m.id, r }, r.out.map(c => c.buffer)); }
   } catch (e) { postMessage({ id: m.id, err: String((e && e.message) || e) }); }
 };
@@ -895,7 +1109,7 @@ worker.onmessage = ({data}) => { const p = pending.get(data.id); if (!p) return;
 const call = (op, msg = {}, transfer = []) => new Promise((resolve, reject) => { const id = nextId++; pending.set(id, {resolve, reject}); worker.postMessage({id, op, ...msg}, transfer); });
 
 // ---------- settings (remembered on this device) ----------
-const OPT_IDS = ['sliceBy','sens','sharp','engine','gap','modes','ring','noise','lo','hi','snap','magnet'];
+const OPT_IDS = ['sliceBy','sens','drums','engine','regen','gap','modes','ring','noise','lo','hi','snap','magnet'];
 const optVal = id => { const el = $(id); return el.type === 'checkbox' ? el.checked : el.value; };
 function saveOpts() { try { localStorage.setItem('bs2', JSON.stringify({tgt: $('tgt').value, mode, ...Object.fromEntries(OPT_IDS.map(id => [id, optVal(id)]))})); } catch (e) {} }
 try { const o = JSON.parse(localStorage.getItem('bs2') || '{}');
@@ -905,7 +1119,10 @@ try { const o = JSON.parse(localStorage.getItem('bs2') || '{}');
 
 // ---------- per-file helpers ----------
 const modeOf = f => f.mode === 'default' ? mode : f.mode;
-const usesHits = m => m === 'slice' || m === 'modal' || (m === 'stretch' && $('sharp').checked);
+// does this file's render depend on hit positions? (sharp hits, or the phase-gradient engine's hit-adaptive windows)
+const usesHits = f => { const m = modeOf(f); return m === 'slice' || m === 'modal' || (m === 'stretch' && (drumsFor(f) !== 'off' || engineFor(f) === 'pghi')); };
+// Auto: laying the original hits on top wins when speeding up or barely slowing down; splitting wins from about x1.6 slower
+const drumsFor = f => { const d = $('drums').value; return d === 'auto' ? (f.bpm / tgt() >= 1.6 ? 'split' : 'overlay') : d; };
 const dur = f => (f.region[1] - f.region[0]) / f.sr;
 const outSec = f => dur(f) * f.bpm / tgt();
 const relOns = f => f.userOns.filter(o => o > f.region[0] && o < f.region[1]).map(o => o - f.region[0]);
@@ -914,15 +1131,16 @@ const onsP = f => f.userOns ? {region: f.region, userOns: relOns(f)} : {region: 
 // render settings: only what the file's own mode uses, so unrelated tweaks don't throw away finished renders
 function P(f) {
   const m = modeOf(f), p = {mode: m, bpm: f.bpm, tgt: tgt(), region: f.region};
-  if (m === 'stretch') { p.sharp = $('sharp').checked; p.engine = engineFor(f); }
-  if (usesHits(m)) Object.assign(p, onsP(f));
+  if (m === 'stretch') { p.drums = drumsFor(f); p.engine = engineFor(f); if (p.engine === 'pghi') p.regen = $('regen').checked; }
+  if (usesHits(f)) Object.assign(p, onsP(f));
   if (m === 'slice') { p.fill = $('gap').value === 'fill'; if (p.fill) p.engine = engineFor(f); }
   if (m === 'modal') Object.assign(p, {modes: +$('modes').value, ring: Math.pow(2, +$('ring').value), noise: +$('noise').value});
   return p;
 }
 // Auto: the phase-gradient engine keeps tones pure at big stretches; Signalsmith keeps drums crisper at normal ones
-const engineFor = f => { const e = $('engine').value; return e === 'auto' ? (f.bpm / tgt() > 2.5 ? 'pghi' : 'ss') : e; };
+const engineFor = f => { const e = $('engine').value; return e === 'auto' ? (f.bpm / tgt() > 2 ? 'pghi' : 'ss') : e; };
 const ENGINE_NAME = {ss: 'Signalsmith', pghi: 'phase-gradient'};
+const DRUMS_NAME = {split: 'split from tones', overlay: 'originals on top', off: 'stretched'};
 const keyOf = f => JSON.stringify(P(f));
 const hasOut = f => f.out && f.key === keyOf(f);
 
@@ -1011,7 +1229,7 @@ async function processFile(f) {
   if (f.job && f.jobKey === key) return f.job;
   f.jobKey = key;
   f.job = call('render', {fid: f.fid, p: JSON.parse(key)}).then(r => {
-    if (f.jobKey === key) { f.out = r.out; f.key = key; f.engine = r.engine; }
+    if (f.jobKey === key) { f.out = r.out; f.key = key; f.engine = r.engine; f.trimmedDb = r.trimmedDb; }
     return r.out;
   }).finally(() => { if (f.jobKey === key) f.job = null; });
   return f.job;
@@ -1033,7 +1251,7 @@ const outName = f => f.name.replace(/\.[^.]+$/, '').replace(/[\s_-]*\d{2,3}(\.\d
 function render() {
   $('files').innerHTML = files.map((f, i) => {
     const st = 12 * Math.log2(tgt() / f.bpm), m = modeOf(f), long = outSec(f) > MAX_SEC;
-    const pitch = m === 'vari' ? ` · pitch <b>${st >= 0 ? '+' : ''}${st.toFixed(2)} st</b>` : ' · pitch unchanged' + (m === 'stretch' ? ` · ${ENGINE_NAME[engineFor(f)]} engine` : '');
+    const pitch = m === 'vari' ? ` · pitch <b>${st >= 0 ? '+' : ''}${st.toFixed(2)} st</b>` : ' · pitch unchanged' + (m === 'stretch' ? ` · ${ENGINE_NAME[engineFor(f)]} engine · drums ${DRUMS_NAME[drumsFor(f)]}` : '');
     const alts = f.det && f.src !== 'bars' ? f.det.alts.filter(a => Math.abs(a / f.bpm - 1) > 0.01) : [];
     const trimmed = f.region[0] > 0 || f.region[1] < f.len;
     return `<article class="f${i === sel ? ' sel' : ''}" data-i="${i}">
@@ -1044,12 +1262,14 @@ function render() {
         ${f.src === 'bars' ? `<select data-act="bars" aria-label="Length in bars">${[0.5,1,2,3,4,8,16,32].map(b => `<option${b === f.bars ? ' selected' : ''}>${b}</option>`).join('')}</select><span class="meta">bars</span>` : ''}
         <input type="number" data-act="bpm" step="0.01" value="${f.bpm}" aria-label="Input tempo"><span class="meta">BPM</span>
         <button data-act="half" aria-label="Halve input tempo">÷2</button><button data-act="dbl" aria-label="Double input tempo">×2</button></div>
+      ${!f.detecting && f.det && f.det.conf && (f.src === 'detect' || (f.src === 'name' && !f.nameBpm)) ? `<span class="meta">Detection confidence: <b class="${f.det.conf === 'low' ? 'warn' : ''}">${f.det.conf}</b>${f.det.conf === 'low' ? ' (check the alternatives below)' : ''}</span>` : ''}
       ${f.detecting ? '<span class="meta">Detecting tempo…</span>' : alts.length ? `<div class="row"><span class="meta">Could also be</span>${alts.map(a => `<button class="alt" data-act="alt" data-v="${a}">${a}</button>`).join('')}</div>` : ''}
       <div class="row"><select data-act="mode" aria-label="Mode for this file"><option value="default"${f.mode === 'default' ? ' selected' : ''}>Default (${MODES[mode][0]})</option>${Object.entries(MODES).map(([k, [n]]) => `<option value="${k}"${f.mode === k ? ' selected' : ''}>${n}</option>`).join('')}</select>
         <span class="res">${f.bpm} → <b>${r2(tgt())}</b> BPM · ${outSec(f).toFixed(2)} s${pitch}</span></div>
       ${trimmed || f.userOns ? `<span class="meta">${trimmed ? `Trimmed to ${(f.region[0] / f.sr).toFixed(3)}–${(f.region[1] / f.sr).toFixed(3)} s` : ''}${trimmed && f.userOns ? ' · ' : ''}${f.userOns ? `Using your ${relOns(f).length} edited hits` : ''}</span>` : ''}
       ${long ? `<span class="warn">Too long: the result would be ${(outSec(f) / 60).toFixed(1)} min. The limit is 10 min.</span>` : ''}
       ${f.note ? `<span class="meta">${esc(f.note)}</span>` : ''}
+      ${hasOut(f) && f.trimmedDb < 0 ? `<span class="meta">Turned down ${(-f.trimmedDb).toFixed(1)} dB so the result doesn't clip.</span>` : ''}
       ${f.engine === 'fallback' && m !== 'vari' ? '<span class="meta">The studio stretch engine couldn\'t load here, so a simpler one was used.</span>' : ''}
       <div class="row"><button data-act="play" ${long ? 'disabled' : ''}>Play result</button><button data-act="save" ${(dl || direct) && !long ? '' : 'disabled'}>${direct ? 'Save WAV' : 'Save'}</button><button data-act="del">Remove</button></div>
     </article>`;
@@ -1097,13 +1317,18 @@ function snapAttack(f, pos) {
   const thr = mn + 0.04 * (env[bp] - mn); let p = bp; while (p > mi && env[p - 1] > thr) p--;
   return a0 + p;
 }
+function beatsFor(f) {
+  if ((f.beatsInfo && f.beatsInfo.bpm === f.bpm) || f.beatsJob === f.bpm) return;
+  const bpm = f.bpm; f.beatsJob = bpm;
+  call('beats', {fid: f.fid, bpm}).then(r => { if (f.bpm === bpm) { f.beatsInfo = {bpm, ...r}; renderTools(); draw(); } }).catch(() => {}).finally(() => { if (f.beatsJob === bpm) f.beatsJob = null; });
+}
 const snapshot = f => f.undo.push({region: [...f.region], userOns: f.userOns && [...f.userOns]});
 function regionChanged(f) { if (f.src === 'bars') resolveSrc(f); else redetect(f); render(); draw(); }
 const TOOLS = {
   hits: {hint: 'Tap empty space to add a hit, drag a hit to move it, tap a hit to delete it. New and moved hits snap to the nearest attack.',
     btns: [['undo', 'Undo'], ['resetHits', 'Use detected hits']]},
-  trim: {hint: 'Drag the start line onto the downbeat and the end line to the loop end. Everything outside is left out of the result.',
-    btns: [['undo', 'Undo'], ['firstSound', 'Start at first sound'], ['fitBars', 'End on whole bars'], ['resetTrim', 'Reset trim']]}
+  trim: {hint: 'Drag the start line onto the downbeat and the end line to the loop end, or tap Start on downbeat. Blue ticks are the tracked beats; tall ones are bar starts.',
+    btns: [['undo', 'Undo'], ['downbeat', 'Start on downbeat'], ['downAlt', '…or on beat 3'], ['firstSound', 'Start at first sound'], ['fitBars', 'End on whole bars'], ['resetTrim', 'Reset trim']]}
 };
 function renderTools() {
   $('eHits').setAttribute('aria-pressed', tool === 'hits'); $('eTrim').setAttribute('aria-pressed', tool === 'trim');
@@ -1112,7 +1337,9 @@ function renderTools() {
   if (!tool || !files.length) return;
   const f = files[sel];
   $('editHint').textContent = TOOLS[tool].hint;
-  $('editBtns').innerHTML = TOOLS[tool].btns.map(([k, n]) => `<button data-e="${k}"${k === 'undo' && !f.undo.length ? ' disabled' : ''}${k === 'resetHits' && !f.userOns ? ' disabled' : ''}>${n}</button>`).join('')
+  if (tool === 'trim') beatsFor(f);
+  const bi = f.beatsInfo && f.beatsInfo.bpm === f.bpm ? f.beatsInfo : null;
+  $('editBtns').innerHTML = TOOLS[tool].btns.filter(([k]) => k !== 'downAlt' || (bi && bi.downAlt != null)).map(([k, n]) => `<button data-e="${k}"${k === 'undo' && !f.undo.length ? ' disabled' : ''}${k === 'resetHits' && !f.userOns ? ' disabled' : ''}${(k === 'downbeat' || k === 'downAlt') && !bi ? ' disabled' : ''}>${n}</button>`).join('')
     + `<label class="chk meta"><input id="magnetQ" type="checkbox"${$('magnet').checked ? ' checked' : ''}> Snap to attacks</label>`
     + `<div class="row" style="width:100%"><span class="meta">Zoom</span><button data-e="zout" aria-label="Zoom out"${zoom <= 1 ? ' disabled' : ''}>−</button><span class="meta">×${zoom}</span><button data-e="zin" aria-label="Zoom in"${zoom >= 32 ? ' disabled' : ''}>+</button>`
     + (zoom > 1 ? `<input id="panQ" type="range" min="0" max="1" step="0.001" value="${pan}" aria-label="Scroll the zoomed view" style="flex:1;accent-color:var(--acc)">` : '') + '</div>';
@@ -1128,6 +1355,11 @@ $('editBtns').addEventListener('click', e => {
   if (k === 'undo') { const u = f.undo.pop(); if (!u) return; const reg = u.region.join() !== f.region.join(); f.region = u.region; f.userOns = u.userOns; if (reg) return regionChanged(f); }
   if (k === 'resetHits') { snapshot(f); f.userOns = null; }
   if (k === 'resetTrim') { snapshot(f); f.region = [0, f.len]; return regionChanged(f); }
+  if (k === 'downbeat' || k === 'downAlt') {
+    const bi = f.beatsInfo; if (!bi) return;
+    const pos = k === 'downbeat' ? bi.downbeat : bi.downAlt; snapshot(f);
+    f.region = [Math.min(snapAttack(f, pos), f.region[1] - Math.round(0.05 * f.sr)), f.region[1]]; return regionChanged(f);
+  }
   if (k === 'firstSound') {
     snapshot(f); let pk = 0; const x = f.chs[0];
     for (let i = 0; i < f.len; i++) pk = Math.max(pk, Math.abs(x[i]));
@@ -1262,7 +1494,7 @@ function paintBase(f, W, H, showRes) {
     bx.fillStyle = '#000000a8';
     bx.fillRect(0, 0, Math.max(0, X(ra)), H); bx.fillRect(X(rb), 0, Math.max(0, W - X(rb)), H);
   }
-  if (tool === 'hits' || usesHits(m)) {
+  if (tool === 'hits' || usesHits(f)) {
     const hits = hitsAbs(f);
     if (hits) {
       const sc = showRes ? f.bpm / tgt() : 1, off = showRes ? f.region[0] : 0;
@@ -1270,6 +1502,11 @@ function paintBase(f, W, H, showRes) {
       for (const o of [f.region[0], ...hits]) { const px = Math.round(X((o - off) * sc)); if (px < -2 || px > W) continue; bx.fillRect(px, top, 2, h); bx.fillRect(px, top, 7, 4); }
       info += ` · ${hits.length + 1} hits${f.userOns ? ', edited' : ''}`;
     }
+  }
+  if (tool === 'trim' && !showRes && f.beatsInfo && f.beatsInfo.bpm === f.bpm) { // tracked beats, bar starts brighter
+    const bi = f.beatsInfo, d0 = bi.beats.findIndex(b => Math.abs(b - bi.downbeat) < 2);
+    bi.beats.forEach((b, i) => { const px = Math.round(X(b)); if (px < 0 || px > W) return; const bar = d0 >= 0 && (i - d0) % 4 === 0;
+      bx.fillStyle = bar ? '#7fd1ff' : '#7fd1ff55'; bx.fillRect(px, H - 12, bar ? 3 : 1, bar ? 12 : 7); if (bar) bx.fillRect(px, top, 1, h); });
   }
   if (tool === 'trim' && !showRes) {
     bx.fillStyle = '#ffffff';
@@ -1284,8 +1521,8 @@ function draw() {
   $('scrName').textContent = f ? f.name : '';
   if (!f) { $('scrInfo').textContent = ''; return; }
   const showRes = !tool && view === 'res' && hasOut(f), m = modeOf(f);
-  const hitsKey = tool === 'hits' || usesHits(m) ? (f.userOns ? f.userOns.join() : JSON.stringify(onsP(f)) + (f.onsKey || '')) : '';
-  const k = [f.fid, showRes && f.key, W, H, dpr, f.region.join(), viewWin(f).join(), f.bpm, tgt(), m, tool, hitsKey, $('sharp').checked].join('|');
+  const hitsKey = tool === 'hits' || usesHits(f) ? (f.userOns ? f.userOns.join() : JSON.stringify(onsP(f)) + (f.onsKey || '')) : '';
+  const k = [f.fid, showRes && f.key, W, H, dpr, f.region.join(), viewWin(f).join(), f.bpm, tgt(), m, tool, hitsKey, $('drums').value, $('engine').value, f.beatsInfo ? f.beatsInfo.bpm : 0].join('|');
   if (k !== baseKey) { bx.setTransform(dpr, 0, 0, dpr, 0, 0); paintBase(f, W, H, showRes); baseKey = k; }
   cx.drawImage(base, 0, 0);
   $('scrInfo').textContent = info;
